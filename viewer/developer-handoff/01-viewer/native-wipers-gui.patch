@@ -1,0 +1,176 @@
+diff --git a/viewer/include/NgWiperChord.h b/viewer/include/NgWiperChord.h
+new file mode 100644
+--- /dev/null
++++ b/viewer/include/NgWiperChord.h
+@@ -0,0 +1,60 @@
++#pragma once
++#include <vsg/core/Value.h>
++#include <vsg/ui/KeyEvent.h>
++#include <array>
++
++// Mark only our reserved physical digit events, not unrelated handled GUI events.
++inline void ngMarkWiperChord(vsg::KeyEvent& e) {
++    e.setValue("ng_wiper_chord", true);
++    e.handled = true;
++}
++inline bool ngIsWiperChord(const vsg::KeyEvent& e) {
++    if(e.keyBase != vsg::KEY_8 && e.keyBase != vsg::KEY_9) return false;
++    bool reserved = false;
++    return e.getValue("ng_wiper_chord", reserved) && reserved;
++}
++
++class NgWiperChord {
++    std::array<bool,8> mods{};
++    std::array<bool,2> held{}, captured{};
++    static int modIndex(vsg::KeySymbol k) {
++        switch(k) {
++            case vsg::KEY_Shift_L: return 0; case vsg::KEY_Shift_R: return 1;
++            case vsg::KEY_Control_L: return 2; case vsg::KEY_Control_R: return 3;
++            case vsg::KEY_Alt_L: return 4; case vsg::KEY_Alt_R: return 5;
++            case vsg::KEY_Super_L: return 6; case vsg::KEY_Super_R: return 7;
++            default: return -1;
++        }
++    }
++    static int digitIndex(vsg::KeySymbol k) { return k==vsg::KEY_8?0:k==vsg::KEY_9?1:-1; }
++public:
++    void reset() { mods.fill(false); held.fill(false); captured.fill(false); }
++    // Return 0=front/generic, 1=rear. Preserve base digit even when modified to */(.
++    int press(vsg::KeyPressEvent& e) {
++        const int m=modIndex(e.keyBase);
++        if(m>=0) {mods[m]=true; return -1;}
++        const int d=digitIndex(e.keyBase);
++        if(d<0) return -1;
++        if(held[d]) {
++            if(captured[d]) ngMarkWiperChord(e);
++            return -1;
++        }
++        held[d]=true;
++        const bool shift=(e.keyModifier&vsg::MODKEY_Shift)||mods[0]||mods[1];
++        const bool ctrl=(e.keyModifier&vsg::MODKEY_Control)||mods[2]||mods[3];
++        const bool other=(e.keyModifier&(vsg::MODKEY_Alt|vsg::MODKEY_Meta))||mods[4]||mods[5]||mods[6]||mods[7];
++        if(!shift||!ctrl||other) return -1;
++        captured[d]=true;
++        ngMarkWiperChord(e);
++        return e.repeatCount>1?-1:d;
++    }
++    void release(vsg::KeyReleaseEvent& e) {
++        const int m=modIndex(e.keyBase);
++        if(m>=0) mods[m]=false;
++        const int d=digitIndex(e.keyBase);
++        if(d<0) return;
++        if(captured[d]) ngMarkWiperChord(e);
++        if(e.repeatCount<=1) {held[d]=false; captured[d]=false;}
++    }
++};
++
+diff --git a/viewer/include/NgWiperKeyHandler.h b/viewer/include/NgWiperKeyHandler.h
+--- a/viewer/include/NgWiperKeyHandler.h
++++ b/viewer/include/NgWiperKeyHandler.h
+@@ -6,13 +6,25 @@
+ #include <array>
+ #include "MyGui.h"
+ #include "Logger.h"
++#include "NgWiperChord.h"
+ class NgWiperKeyHandler final : public vsg::Inherit<vsg::Visitor,NgWiperKeyHandler> {
+     vsg::ref_ptr<GUIParams> params;
+     std::array<bool,4> held{};
++    NgWiperChord chord;
+     static int command(vsg::KeySymbol k){return k==vsg::KEY_F13?0:k==vsg::KEY_F14?1:k==vsg::KEY_F15?2:k==vsg::KEY_F16?3:-1;}
+ public:
+     explicit NgWiperKeyHandler(vsg::ref_ptr<GUIParams> p):params(std::move(p)){}
+     void apply(vsg::KeyPressEvent& e) override {
++        const int bank=chord.press(e);
++        if(bank>=0&&params){
++            if(params->ngTemWipersAvailable){
++                auto& enabled=bank==0?params->ngTemWipersFront:params->ngTemWipersRear;
++                enabled=!enabled;LOG_INFO("NG TEM15 %s wipers hotkey: %s",bank==0?"front":"rear",enabled?"on":"off");
++            }else if(bank==0&&params->ngGlassWiperAvailable){
++                params->ngGlassWipers=!params->ngGlassWipers;
++                LOG_INFO("NG wipers hotkey: %s",params->ngGlassWipers?"on":"off");
++            }
++        }
+         const int idx=command(e.keyBase);if(idx<0)return;
+         if(!held[idx]&&params&&!e.handled){
+             if(idx==3){
+@@ -31,6 +43,9 @@
+         }
+         held[idx]=true;e.handled=true;
+     }
+-    void apply(vsg::KeyReleaseEvent& e) override {const int idx=command(e.keyBase);if(idx>=0){held[idx]=false;e.handled=true;}}
+-    void apply(vsg::FocusOutEvent&) override {held.fill(false);}
++    void apply(vsg::KeyReleaseEvent& e) override {chord.release(e);const int idx=command(e.keyBase);if(idx>=0){held[idx]=false;e.handled=true;}}
++    void apply(vsg::FocusOutEvent&) override {held.fill(false);chord.reset();}
++    void apply(vsg::FocusInEvent&) override {held.fill(false);chord.reset();}
+ };
++
++
+diff --git a/viewer/src/UpdateControlToServerHandler.cpp b/viewer/src/UpdateControlToServerHandler.cpp
+--- a/viewer/src/UpdateControlToServerHandler.cpp
++++ b/viewer/src/UpdateControlToServerHandler.cpp
+@@ -1,3 +1,4 @@
++#include "NgWiperChord.h"
+ #include "UpdateControlToServerHandler.h"
+ //#include "Logger.h"
+ #include "tcp-client.h"
+@@ -22,6 +23,7 @@
+ //------------------------------------------------------------------------------
+ void UpdateControlToServerHandler::apply(vsg::KeyPressEvent& keyPress)
+ {
++    if (ngIsWiperChord(keyPress)) return;
+ //    LOG_INFO("press %u", keyPress.keyBase);
+     // Массив нажатых клавиш для сервера
+     if (KeySymbolsRRS.count(keyPress.keyBase))
+@@ -39,6 +41,7 @@
+ //------------------------------------------------------------------------------
+ void UpdateControlToServerHandler::apply(vsg::KeyReleaseEvent& keyRelease)
+ {
++    if (ngIsWiperChord(keyRelease)) return;
+ //    LOG_INFO("release %u", keyRelease.keyBase);
+     if (_pressed_keys.erase(keyRelease.keyBase))
+     {
+diff --git a/viewer/src/UpdateViewerHandler.cpp b/viewer/src/UpdateViewerHandler.cpp
+--- a/viewer/src/UpdateViewerHandler.cpp
++++ b/viewer/src/UpdateViewerHandler.cpp
+@@ -1,3 +1,4 @@
++#include "NgWiperChord.h"
+ #include "UpdateViewerHandler.h"
+ 
+ #include "UpdateControlToServerHandler.h"
+@@ -211,6 +212,7 @@
+ //------------------------------------------------------------------------------
+ void UpdateViewerHandler::apply(vsg::KeyPressEvent& keyPress)
+ {
++    if (ngIsWiperChord(keyPress)) return;
+     if (_keyboard)
+     {
+         keyPress.accept(*_keyboard);
+@@ -413,6 +415,7 @@
+ //------------------------------------------------------------------------------
+ void UpdateViewerHandler::apply(vsg::KeyReleaseEvent& keyRelease)
+ {
++    if (ngIsWiperChord(keyRelease)) return;
+     if (_keyboard)
+     {
+         keyRelease.accept(*_keyboard);
+diff --git a/viewer/CMakeLists.txt b/viewer/CMakeLists.txt
+--- a/viewer/CMakeLists.txt
++++ b/viewer/CMakeLists.txt
+@@ -17,6 +17,12 @@
+ file(GLOB TARGET_SOURCES include/*.h src/*.cpp)
+ 
+ add_executable(${TARGET} ${TARGET_SOURCES})
++
++if(WIN32 AND MINGW)
++    target_link_options(${TARGET} PRIVATE -mwindows)
++elseif(WIN32)
++    set_target_properties(${TARGET} PROPERTIES WIN32_EXECUTABLE TRUE)
++endif()
+ 
+ # Optimization flags
+ target_compile_options(${TARGET} PRIVATE
+@@ -62,3 +68,5 @@
+     display/include
+     ./include
+ )
++
++

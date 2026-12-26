@@ -1,0 +1,58 @@
+#ifndef CAMERA_HANDLER_H
+#define CAMERA_HANDLER_H
+
+#include <vsg/core/Inherit.h>
+#include <vsg/core/Visitor.h>
+#include <vsg/core/ref_ptr.h>
+#include <vsg/maths/vec3.h>
+
+struct EditorContext;
+
+namespace vsg
+{
+
+class FrameEvent;
+class MoveEvent;
+class Node;
+class ScrollWheelEvent;
+
+}
+
+class CameraHandler : public vsg::Inherit<vsg::Visitor, CameraHandler>
+{
+public:
+    explicit CameraHandler(EditorContext& context);
+    virtual ~CameraHandler() = default;
+
+    virtual void apply(vsg::MoveEvent& moveEvent) override;
+    virtual void apply(vsg::ScrollWheelEvent& scrollWheel) override;
+    virtual void apply(vsg::FrameEvent& frame) override;
+
+    const vsg::dvec3& get_front() const;
+    const vsg::dvec3& get_right() const;
+    const vsg::dvec3& get_up() const;
+
+    // Create plane perpedicular to camera normal and passing through
+    // specified point to test for intersections
+    vsg::ref_ptr<vsg::Node> create_front_plane(
+        const vsg::dvec3& point,
+        vsg::dvec3* up_out = nullptr
+    ) const;
+
+private:
+    void calculate_front();
+    void calculate_right();
+    void calculate_up();
+
+private:
+    EditorContext& context_;
+
+    double yaw_deg_ = 0.0;
+    double pitch_deg_ = 0.0;
+
+    vsg::dvec3 front_;
+    vsg::dvec3 right_;
+    vsg::dvec3 up_;
+};
+
+#endif // CAMERA_HANDLER_H

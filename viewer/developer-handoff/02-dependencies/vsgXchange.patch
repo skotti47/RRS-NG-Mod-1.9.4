@@ -1,0 +1,227 @@
+diff --git a/src/ktx/ktx.cpp b/src/ktx/ktx.cpp
+index 9e5f233..6e0b5db 100644
+--- a/src/ktx/ktx.cpp
++++ b/src/ktx/ktx.cpp
+@@ -23,8 +23,19 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
+ // #include <vk_format.h>
+ 
+ #include <algorithm>
++#include <cctype>
++#include <cstdlib>
++#include <string_view>
+ #include <cstring>
+ #include <iostream>
++#include <iterator>
++#include <limits>
++#ifdef _WIN32
++#ifndef NOMINMAX
++#define NOMINMAX
++#endif
++#include <windows.h>
++#endif
+ 
+ // https://docs.vulkan.org/samples/latest/samples/performance/texture_compression_basisu/README.html
+ // https://github.com/KhronosGroup/3D-Formats-Guidelines/blob/main/KTXDeveloperGuide.md
+@@ -336,6 +347,106 @@ vsg::ref_ptr<vsg::Data> ktx::Implementation::readKtx(ktxTexture* texture, const
+     return data;
+ }
+ 
++    // RRS NG low-memory override. The values are read once, before parallel
++    // loaders begin; absent/invalid settings retain the stock path exactly.
++    namespace
++    {
++        uint32_t memoryEdge(const char* setting)
++        {
++#ifdef _WIN32
++            // The executable may set this with Qt or WinAPI after CRT startup.
++            // Read the Windows process environment, not the CRT's private copy.
++            char value[16]{};
++            const DWORD length = GetEnvironmentVariableA(setting, value, DWORD(sizeof(value)));
++            if (!length || length >= sizeof(value)) return 0;
++            const std::string_view text(value, length);
++#else
++            const char* value = std::getenv(setting);
++            if (!value) return 0;
++            const std::string_view text(value);
++#endif
++            if (text == "256") return 256;
++            if (text == "512") return 512;
++            if (text == "1024") return 1024;
++            if (text == "2048") return 2048;
++            return 0;
++        }
++
++        struct EdgeBudget
++        {
++            uint32_t maxEdge = 0;
++            uint32_t minRetainedEdge = 0;
++        };
++
++        EdgeBudget memoryEdgeFor(const vsg::Path& filename)
++        {
++            if (!filename) return {};
++            auto path = filename.string();
++            std::replace(path.begin(), path.end(), '\\', '/');
++            std::transform(path.begin(), path.end(), path.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
++            const auto leaf = path.substr(path.find_last_of('/') + 1);
++            if (leaf.size() < 5 || leaf.compare(leaf.size() - 5, 5, ".ktx2") != 0) return {};
++
++            for (const auto* protectedPart : {"/shaders/", "/fonts/", "/gui/", "/ui/", "/hud/", "/icons/", "/sprites/", "/skybox/", "/default-objects/", "/rm_signals/", "/signals/"})
++                if (path.find(protectedPart) != std::string::npos) return {};
++            for (const auto* protectedName : {"sky", "sprite", "font", "hud", "icon", "ui_", "signal", "svetofor", "semafor", "sig_lens"})
++                if (leaf.find(protectedName) != std::string::npos) return {};
++
++            const auto routeRoot = path.find("/routes/");
++            const bool routeScoped = routeRoot != std::string::npos && path.find("/textures/", routeRoot + 8) != std::string::npos;
++            const bool modelScoped = !routeScoped && path.find("/data/models/") != std::string::npos;
++            bool knownExterior = false;
++            if (modelScoped)
++            {
++                // In the same installed stock folder there may be cab textures;
++                // allow only positively identified exterior atlases.
++                for (const auto* forbidden : {"cab", "kab", "pult", "dash", "meter", "panel", "okna", "glass", "stek", "wind", "alsn", "epk", "digit", "lamp", "emiss", "_emis"})
++                    if (leaf.find(forbidden) != std::string::npos) return {};
++                for (const auto* exterior : {"kuzov", "kuz_", "body_", "dah_", "pol_albedo", "mord_", "bogie", "telega", "cistern", "gondola", "hopper", "wagon", "wag_"})
++                    if (leaf.find(exterior) != std::string::npos) { knownExterior = true; break; }
++            }
++            if (!routeScoped && !knownExterior) return {};
++
++            static const auto routeEdge = memoryEdge("RRS_NG_KTX2_MAX_EDGE");
++            static const auto vehicleEdge = memoryEdge("RRS_NG_KTX2_VEHICLE_MAX_EDGE");
++            static const bool reported = [] {
++                std::clog << "RRS NG KTX2 mip cap: route=" << routeEdge
++                          << " vehicle-exterior=" << vehicleEdge
++                          << " track-min=512 (0=off, original/decompressed transient mips unchanged)"
++                          << std::endl;
++                return true;
++            }();
++            (void)reported;
++            if (knownExterior) return {vehicleEdge, 0};
++
++            const bool trackAtlas = leaf.find("tbb_rails") != std::string::npos || leaf.find("track") != std::string::npos ||
++                leaf.find("rails") != std::string::npos || leaf.find("sleeper") != std::string::npos ||
++                leaf.find("shpal") != std::string::npos || leaf.find("rels") != std::string::npos ||
++                path.find("/tracks/", routeRoot + 8) != std::string::npos;
++            if (trackAtlas && routeEdge) return {std::max(512u, routeEdge), 512};
++            return {routeEdge, 0};
++        }
++
++        uint32_t firstKeptLevel(const ktxTexture2& texture, EdgeBudget budget, const vsg::FormatTraits& format)
++        {
++            if (!budget.maxEdge || texture.numDimensions != 2 || texture.numFaces != 1 ||
++                texture.numLayers != 1 || texture.isArray || texture.isCubemap ||
++                texture.generateMipmaps || texture.numLevels < 2 ||
++                format.blockWidth < 2 || format.blockHeight < 2) return 0;
++            uint32_t width = texture.baseWidth, height = texture.baseHeight, first = 0;
++            while (std::max(width, height) > budget.maxEdge && first + 1 < texture.numLevels)
++            {
++                const auto nextWidth = std::max(width >> 1, 1u);
++                const auto nextHeight = std::max(height >> 1, 1u);
++                if (budget.minRetainedEdge && std::max(nextWidth, nextHeight) < budget.minRetainedEdge) break;
++                width = nextWidth;
++                height = nextHeight;
++                ++first;
++            }
++            return first;
++        }
++    }
++
+ vsg::ref_ptr<vsg::Data> ktx::Implementation::readKtx2(ktxTexture2* texture, const vsg::Path& filename) const
+ {
+     uint32_t width = texture->baseWidth;
+@@ -391,58 +502,61 @@ vsg::ref_ptr<vsg::Data> ktx::Implementation::readKtx2(ktxTexture2* texture, cons
+ 
+     const auto numLayers = texture->numLayers;
+     VkFormat format = static_cast<VkFormat>(texture->vkFormat);
+-
+     auto formatTraits = vsg::getFormatTraits(format);
+-
+-    width = (width + formatTraits.blockWidth - 1) / formatTraits.blockWidth;
+-    height = (height + formatTraits.blockHeight - 1) / formatTraits.blockHeight;
+-    depth = (depth + formatTraits.blockDepth - 1) / formatTraits.blockDepth;
+-
+-    uint32_t numMipMaps = texture->numLevels;
++    const auto firstKeep = firstKeptLevel(*texture, memoryEdgeFor(filename), formatTraits);
+ 
+     vsg::Data::Properties layout;
+     layout.format = format;
+-
+     layout.blockWidth = formatTraits.blockWidth;
+     layout.blockHeight = formatTraits.blockHeight;
+     layout.blockDepth = formatTraits.blockDepth;
+-
+-    layout.mipLevels = numMipMaps;
+     layout.origin = static_cast<uint8_t>(((texture->orientation.x == KTX_ORIENT_X_RIGHT) ? 0 : 1) |
+                                          ((texture->orientation.y == KTX_ORIENT_Y_DOWN) ? 0 : 2) |
+                                          ((texture->orientation.z == KTX_ORIENT_Z_OUT) ? 0 : 4));
+ 
+     uint32_t valueSize = formatTraits.size;
+-
+     auto texture1 = ktxTexture(texture);
+     Mipmaps mipmaps;
+-    mipmaps.maxMipMapLevel = numMipMaps;
+-    ktxTexture_IterateLevelFaces(texture1, imageIterator, &mipmaps);
++    mipmaps.maxMipMapLevel = texture->numLevels;
++    const auto result = ktxTexture_IterateLevelFaces(texture1, imageIterator, &mipmaps);
++    if (result != KTX_SUCCESS) return {};
+ 
+-    // compute the textureSize.
++    auto first = mipmaps.mipmaps.lower_bound(static_cast<int>(firstKeep));
++    if (first == mipmaps.mipmaps.end() || first->second.faces.empty()) return {};
++    if (firstKeep != 0)
++    {
++        const auto& baseFace = first->second.faces.begin()->second;
++        width = static_cast<uint32_t>(baseFace.width);
++        height = static_cast<uint32_t>(baseFace.height);
++        depth = static_cast<uint32_t>(baseFace.depth);
++    }
++
++    width = (width + formatTraits.blockWidth - 1) / formatTraits.blockWidth;
++    height = (height + formatTraits.blockHeight - 1) / formatTraits.blockHeight;
++    depth = (depth + formatTraits.blockDepth - 1) / formatTraits.blockDepth;
++    layout.mipLevels = static_cast<uint32_t>(std::distance(first, mipmaps.mipmaps.end()));
++
++    // Copy only the retained compressed mip data. Both miplevels and byte
++    // offsets are rebased, so this is a smaller CPU/Vulkan image, not sampler LOD.
+     ktx_uint64_t textureSize = 0;
+-    for (auto& [level, mipmap] : mipmaps.mipmaps)
++    for (auto iter = first; iter != mipmaps.mipmaps.end(); ++iter)
+     {
+-        for (auto& [face, faceData] : mipmap.faces)
+-        {
+-            textureSize += faceData.faceLodSize;
+-        }
++        for (auto& [face, faceData] : iter->second.faces) textureSize += faceData.faceLodSize;
+     }
++    if (!textureSize || textureSize > std::numeric_limits<uint32_t>::max()) return {};
+ 
+-    // copy the data and repack into ordering assumed by VSG
+     uint8_t* copiedData = static_cast<uint8_t*>(vsg::allocate(textureSize, vsg::ALLOCATOR_AFFINITY_DATA));
+-
+     ktx_uint64_t offset = 0;
+ 
+-    auto mipmapLayout = vsg::MipmapLayout::create(mipmaps.mipmaps.size());
+-
+-    for (auto& [level, mipmap] : mipmaps.mipmaps)
++    auto mipmapLayout = vsg::MipmapLayout::create(layout.mipLevels);
++    uint32_t level = 0;
++    for (auto iter = first; iter != mipmaps.mipmaps.end(); ++iter, ++level)
+     {
++        const auto& mipmap = iter->second;
+         const auto& firstFace = mipmap.faces.begin()->second;
+         mipmapLayout->set(level, vsg::uivec4(firstFace.width, firstFace.height, firstFace.depth, static_cast<uint32_t>(offset)));
+         for (auto& [face, faceData] : mipmap.faces)
+         {
+-
+             std::memcpy(copiedData + offset, faceData.pixels, faceData.faceLodSize);
+             offset += faceData.faceLodSize;
+         }
+@@ -515,7 +629,7 @@ vsg::ref_ptr<vsg::Object> ktx::Implementation::read(const vsg::Path& filename, v
+         {
+             ktxTexture2* texture = nullptr;
+             result = ktxTexture2_CreateFromStdioStream(file, KTX_TEXTURE_CREATE_LOAD_IMAGE_DATA_BIT, &texture);
+-            if (result == KTX_SUCCESS) data = readKtx2(texture, filename);
++            if (result == KTX_SUCCESS) data = readKtx2(texture, filenameToUse);
+             if (texture) ktxTexture2_Destroy(texture);
+         }
+     }

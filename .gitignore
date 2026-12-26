@@ -1,0 +1,10 @@
+# Local build artifacts and credentials
+**/build/
+**/output/
+*.exe
+*.dll
+*.pdb
+*.dmp
+*.log
+.env
+.env.local

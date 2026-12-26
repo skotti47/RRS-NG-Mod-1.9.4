@@ -1,0 +1,4 @@
+#include "NgWeatherTransition.h"
+#include <cassert>
+#include <iostream>
+int main(){using namespace ngweather; Transition x; x.update(3,0,0,.4f,.1f); assert(x.applied==3&&x.rain==0); for(int i=0;i<4;i++)x.update(4,.8,.6,1.2,.1f);assert(x.rain<.03f);float prev=x.rain;for(int i=0;i<100;i++){x.update(4,.8,.6,1.2,.1f);assert(x.rain-prev<=.012f);prev=x.rain;}assert(x.rain>.79f&&x.thunder>.59f);for(int i=0;i<150;i++){float prev=x.rain;x.update(13,0,0,.4,.1f);assert(prev-x.rain<=.020f);}assert(x.applied==13&&x.fog>.99);for(int i=0;i<120;i++){float prev=x.fog;x.update(0,0,0,.4,.1f);assert(prev-x.fog<=.017f);}assert(x.applied==0&&x.fog<.01&&x.rain<.01);std::cout<<"Weather transition math OK\n";}

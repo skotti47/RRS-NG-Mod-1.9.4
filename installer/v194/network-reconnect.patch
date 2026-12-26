@@ -1,0 +1,3356 @@
+--- a/network/include/tcp-client.h
++++ b/network/include/tcp-client.h
+@@ -57,6 +57,8 @@
+     void sendSimSpeedCommand(int speed_factor);
+ 
+     bool isConnected() const;
++    void setCommandsEnabled(bool enabled) noexcept { commands_enabled = enabled; }
++    void stopReconnect();
+ 
+ signals:
+ 
+@@ -127,6 +129,9 @@
+     int connection_attempts = 0;
+     static constexpr int MAX_CONNECTION_ATTEMPTS = 60;
+ 
++    bool commands_enabled = true;
++    bool reconnect_allowed = true;
++    void resetReceiveState() noexcept;
+     bool canSend() const;
+ 
+     void connectToServer(const tcp_config_t &tcp_config);
+--- a/network/src/tcp-client.cpp
++++ b/network/src/tcp-client.cpp
+@@ -8,6 +8,8 @@
+ #include    <QIODevice>
+ #include    <QNetworkProxy>
+ #include    <QTcpSocket>
++#include    <QtEndian>
++#include    "lz4.h"
+ 
+ //------------------------------------------------------------------------------
+ //
+@@ -94,7 +96,7 @@
+ //------------------------------------------------------------------------------
+ void TcpClient::sendSwitchCommand(QByteArray switch_command)
+ {
+-    if (!canSend()) return;
++    if (!canSend() || !commands_enabled) return;
+ 
+     network_data_t request;
+     request.stype = STYPE_COMMAND_SWITCH_CONTROL;
+@@ -109,7 +111,7 @@
+ //------------------------------------------------------------------------------
+ void TcpClient::sendSignalCommand(QByteArray signal_command)
+ {
+-    if (!canSend()) return;
++    if (!canSend() || !commands_enabled) return;
+ 
+     network_data_t request;
+     request.stype = STYPE_COMMAND_SIGNAL_CONTROL;
+@@ -124,7 +126,7 @@
+ //------------------------------------------------------------------------------
+ void TcpClient::sendBuildRouteCommand(QByteArray route_command)
+ {
+-    if (!canSend()) return;
++    if (!canSend() || !commands_enabled) return;
+ 
+     network_data_t request;
+     request.stype = STYPE_COMMAND_BUILD_ROUTE;
+@@ -139,7 +141,7 @@
+ //------------------------------------------------------------------------------
+ void TcpClient::sendTrainRouteCommand(QByteArray route_command)
+ {
+-    if (!canSend()) return;
++    if (!canSend() || !commands_enabled) return;
+ 
+     network_data_t request;
+     request.stype = STYPE_COMMAND_TRAIN_ROUTE;
+@@ -154,7 +156,7 @@
+ //------------------------------------------------------------------------------
+ void TcpClient::sendShuntingRouteCommand(QByteArray route_command)
+ {
+-    if (!canSend()) return;
++    if (!canSend() || !commands_enabled) return;
+ 
+     network_data_t request;
+     request.stype = STYPE_COMMAND_SHUNTING_ROUTE;
+@@ -169,7 +171,7 @@
+ //------------------------------------------------------------------------------
+ void TcpClient::sendVehicleControl(QByteArray vehicle_control_by_keyboard)
+ {
+-    if (!canSend()) return;
++    if (!canSend() || !commands_enabled) return;
+ 
+     network_data_t request;
+     request.stype = STYPE_COMMAND_VEHICLE_CONTROL;
+@@ -184,7 +186,7 @@
+ //------------------------------------------------------------------------------
+ void TcpClient::sendNewTrainName(int train_idx, const QString &new_name)
+ {
+-    if (!canSend()) return;
++    if (!canSend() || !commands_enabled) return;
+ 
+     network_data_t request;
+     request.stype = STYPE_COMMAND_RENAME_TRAIN;
+@@ -203,7 +205,7 @@
+ //------------------------------------------------------------------------------
+ void TcpClient::sendReverseTrain(int train_idx)
+ {
+-    if (!canSend()) return;
++    if (!canSend() || !commands_enabled) return;
+ 
+     network_data_t request;
+     request.stype = STYPE_COMMAND_REVERSE_TRAIN;
+@@ -221,7 +223,7 @@
+ //------------------------------------------------------------------------------
+ void TcpClient::sendSimSpeedCommand(int speed_factor)
+ {
+-    if (!canSend()) return;
++    if (!canSend() || !commands_enabled) return;
+ 
+     network_data_t request;
+     request.stype = STYPE_COMMAND_SET_SIMULATION_SPEED;
+@@ -267,6 +269,7 @@
+ void TcpClient::connectToServer(const tcp_config_t &tcp_config)
+ {
+     socket->abort();
++    resetReceiveState();
+     socket->connectToHost(QHostAddress(tcp_config.host_addr),
+                           tcp_config.port,
+                           QIODevice::ReadWrite);
+@@ -364,8 +367,26 @@
+ //------------------------------------------------------------------------------
+ //
+ //------------------------------------------------------------------------------
++void TcpClient::resetReceiveState() noexcept
++{
++    recvBuff.clear();
++    received_data = network_data_t{};
++    wait_data_size = 0;
++    is_first_data = true;
++}
++
++void TcpClient::stopReconnect()
++{
++    reconnect_allowed = false;
++    commands_enabled = false;
++    if (connectionTimer) connectionTimer->stop();
++    resetReceiveState();
++    if (socket) socket->abort();
++}
++
+ void TcpClient::slotConnect()
+ {
++    resetReceiveState();
+     connectionTimer->stop();
+     connection_attempts = 0;
+     emit connected();
+@@ -376,6 +397,8 @@
+ //------------------------------------------------------------------------------
+ void TcpClient::slotDisconnect()
+ {
++    resetReceiveState();
++    if (!reconnect_allowed) return;
+     emit sendLogMessage("Disconnected from the server. Try to reconnect...");
+     connection_attempts = 0;
+     socket->abort();
+@@ -388,6 +411,7 @@
+ //------------------------------------------------------------------------------
+ void TcpClient::slotOnConnectionTimeout()
+ {
++    if (!reconnect_allowed) return;
+     ++connection_attempts;
+ 
+     if (connection_attempts > MAX_CONNECTION_ATTEMPTS)
+@@ -423,45 +447,50 @@
+ void TcpClient::slotReceive()
+ {
+     if (!canSend()) return;
+-
+-    while (socket->bytesAvailable())
+-    {
+-        recvBuff.append(socket->readAll());
+-    }
+-
+-    // Если прислали данных не меньше, чем стандартное начало пакета - будем читать
+-    while (recvBuff.size() >= (sizeof(wait_data_size) + sizeof(StructureType)))
+-    {
+-        // Если ждём новый пакет - читаем его ожидаемый размер
+-        if (is_first_data)
++    // RRS 1.9.4 wire format: total length (BE u32), type (u8),
++    // compression (u8), optional original length (BE u32), QByteArray.
++    // The total length includes its own header. Never retain partial data
++    // across TCP sessions, trust a length before checking it, or decode a
++    // frame using bytes belonging to a later frame.
++    constexpr quint32 MaxPacket = 256u * 1024u * 1024u;
++    auto badFrame = [this]() {
++        emit sendLogMessage("NG network: invalid packet framing, reconnecting");
++        resetReceiveState();
++        socket->abort();
++    };
++    recvBuff.append(socket->readAll());
++    if (recvBuff.size() > qint64(MaxPacket) * 2) { badFrame(); return; }
++    while (canSend() && recvBuff.size() >= 4)
++    {
++        const auto* p = reinterpret_cast<const uchar*>(recvBuff.constData());
++        const quint32 n = qFromBigEndian<quint32>(p);
++        if (n < 10 || n > MaxPacket) { badFrame(); return; }
++        if (recvBuff.size() < n) return;
++        const uchar type = p[4], compressed = p[5];
++        if (compressed > 1 || type > STYPE_STATIONS_DATA ||
++            (compressed && n < 14)) { badFrame(); return; }
++        const quint32 offset = compressed ? 10u : 6u;
++        quint32 length = qFromBigEndian<quint32>(p + offset);
++        if (length == 0xffffffffu && !compressed) length = 0;
++        if (length != n - offset - 4u) { badFrame(); return; }
++        network_data_t packet;
++        packet.data_size = n;
++        packet.stype = static_cast<StructureType>(type);
++        packet.is_compression = compressed != 0;
++        if (compressed)
+         {
+-            QDataStream stream(&recvBuff, QIODevice::ReadOnly);
+-
+-            stream >> wait_data_size;
+-
+-            is_first_data = false;
+-        }
+-
+-        // Если прислали данных не меньше, чем ожидается - забираем их
+-        if (recvBuff.size() >= wait_data_size)
+-        {
+-            // Десериализуем принятые данные в структуру сетевого пакета
+-            received_data.deserialize(recvBuff);
+-
+-            // Обработка принятого сетевого пакета
+-            process_received_data(received_data);
+-
+-            // Оставляем в буфере только непрочитанный хвост
+-            recvBuff = recvBuff.mid(wait_data_size);
+-
+-            // Снова ждём новый пакет
+-            is_first_data = true;
++            const quint32 original = qFromBigEndian<quint32>(p + 6);
++            if (!original || original > MaxPacket || !length) { badFrame(); return; }
++            packet.data.resize(original);
++            const int output = LZ4_decompress_safe(
++                reinterpret_cast<const char*>(p + offset + 4), packet.data.data(),
++                static_cast<int>(length), static_cast<int>(original));
++            if (output != static_cast<int>(original)) { badFrame(); return; }
+         }
+         else
+-        {
+-            // Данных пока прислали недостаточно - выходим, ждём следующих
+-            break;
+-        }
++            packet.data = QByteArray(reinterpret_cast<const char*>(p + offset + 4), length);
++        recvBuff.remove(0, n);
++        process_received_data(packet);
+     }
+ }
+ 
+--- a/viewer/include/RouteViewer.h
++++ b/viewer/include/RouteViewer.h
+@@ -1,192 +1,208 @@
+-#include <array>
+-#include <vsg/core/Array.h>
+-#ifndef ROUTE_VIEWER_H
+-#define ROUTE_VIEWER_H
+-
+-#include "settings.h"
++#include <array>
++#include <QByteArray>
++#include <chrono>
++#include <vsg/core/Array.h>
++#ifndef ROUTE_VIEWER_H
++#define ROUTE_VIEWER_H
++
++#include "settings.h"
+ #include "NgMemoryPolicy.h"
+-#include "NgSkyGlow.h"
+-
+-#include <vsg/core/ref_ptr.h>
+-#include <vsg/core/Value.h>
+-#include <memory>
+-
+-class  CfgReader;
+-class  FileSystem;
+-class  NewSkybox;
+-struct GUIParams;
+-class  QByteArray;
+-class  ScreenshotWriter;
+-class  SoundManager;
+-class  NgWeatherAudio;
+-class  NgWeatherClient;
+-class NgWorldRain;
+-class NgSignalBeams;
+-class NgDieselExhaust;
+-class NgWheelSnow;
+-namespace ngarc { class ArcEffect; }
+-namespace ngmirror { class Effect; }
+-namespace ngturnout { class Visuals; }
+-namespace ngseason {class TreeIndex;}
+-class  StationsHandler;
+-class  Sun;
+-class  TcpClient;
+-class  TrafficLightsHandler;
+-class  TrainLabelsHandler;
+-class  UpdateViewerHandler;
+-class  VehiclesHandler;
+-class  WorldCulling;
+-namespace ngroof { class Index; }
+-
+-namespace vsg
+-{
+-
+-class AmbientLight;
+-class Camera;
+-class CommandGraph;
+-class Group;
+-class LookAt;
+-class Node;
+-class Options;
+-class RegionOfInterest;
+-class ShadowSettings;
+-class View;
+-class Viewer;
+-class Window;
+-class WindowTraits;
+-
+-}
+-
+-//------------------------------------------------------------------------------
+-//
+-//------------------------------------------------------------------------------
+-class RouteViewer final : public QObject
+-{
+-    Q_OBJECT
+-
+-public:
+-    explicit RouteViewer(QObject* parent = nullptr);
+-    ~RouteViewer();
+-
+-    void initialize(int argc, char* argv[]);
+-
+-    int run();
+-
+-private:
+-    void loadSettings();
+-    void loadNetworkSettings(CfgReader& cfg, const QString& section);
+-    void loadLoggerSettings(CfgReader& cfg, const QString& section);
+-    void loadModelsSettings(CfgReader& cfg, const QString& section);
+-    void loadStationsTextSettings(CfgReader& cfg, const QString& section);
+-    void loadTrainLabelsTextSettings(CfgReader& cfg, const QString& section);
+-    void loadWindowSettings(CfgReader& cfg, const QString& section);
+-    void loadHUDSettings(CfgReader& cfg, const QString& section);
+-    void loadLightSettings(CfgReader& cfg, const QString& section);
+-    void loadCameraSettings(CfgReader& cfg, const QString& section);
+-    void loadFreeCameraSettings(CfgReader& cfg, const QString& section);
+-    void loadCabineCameraSettings(CfgReader& cfg, const QString& section);
+-    void loadExternalCameraSettings(CfgReader& cfg, const QString& section);
+-    void loadFollowCameraSettings(CfgReader& cfg, const QString& section);
+-
+-    void configureLogLevel() const;
+-
+-    void overrideSettingsByCommandLine(int argc, char* argv[]);
+-
+-    void initVsgOptions();
+-    void initWindowTraits();
+-    void initWindow(bool try_screenNum_exception = true);
+-    void initCamera();
+-    void initScenegraph();
+-
+-    void initLights();
+-    void configureShaders();
+-
+-    void initView();
+-    void initCommandGraph();
+-    void initViewer();
+-
+-    void initTcpClient();
+-
+-    bool loadRoute();
+-
+-private slots:
+-    void slotRecvLogMessage(QString msg);
+-
+-    void slotConnectedToSimulator();
+-
+-    void slotGetRouteInfoData(QByteArray &data);
+-
+-    void slotGetSignalsData(QByteArray &sig_data);
+-
+-    void slotGetStationsData(QByteArray &stations_data);
+-
+-    void slotGetVehicleInfoData(QByteArray &data);
+-
+-    void slotGetTrainsData(QByteArray &data);
+-
+-    void slotUpdated();
+-
+-private:
+-    bool  is_ready = false;
+-    bool  is_connection_abandoned = false;
+-    bool  is_route = false;
+-    bool  is_signals = false;
+-    bool  is_stations = false;
+-    bool  is_vehicles = false;
+-
+-    settings_t settings;
+-    ngmemory::Policy ngMemoryPolicy;
+-
+-    vsg::ref_ptr<GUIParams>            GUIparams;
+-    vsg::ref_ptr<UpdateViewerHandler>  upd_viewer_handler;
+-
+-    std::unique_ptr<TcpClient>             tcp_client;
+-    std::unique_ptr<SoundManager>          sound_manager;
+-    std::unique_ptr<NgWeatherAudio>        ngWeatherAudio;
+-    std::unique_ptr<NgWeatherClient>       ngWeatherClient;
+-    std::unique_ptr<NgWorldRain> ngWorldRain;
+-    std::unique_ptr<NgSignalBeams> ngSignalBeams;
+-    std::unique_ptr<NgWorldRain> ngWorldLeaves;
+-    std::unique_ptr<NgDieselExhaust> ngDieselExhaust;
+-    std::unique_ptr<NgWheelSnow> ngWheelSnow;
+-    std::unique_ptr<ngarc::ArcEffect> ngArc;
+-    std::unique_ptr<ngmirror::Effect> ngMirrors;
+-    std::unique_ptr<ngturnout::Visuals> ngTurnouts;
+-    std::unique_ptr<ngseason::TreeIndex> ngTrees;
+-    vsg::ref_ptr<vsg::vec4Array> ngSeasonState;
++#include "NgSkyGlow.h"
++
++#include <vsg/core/ref_ptr.h>
++#include <vsg/core/Value.h>
++#include <memory>
++
++class  CfgReader;
++class  FileSystem;
++class  NewSkybox;
++struct GUIParams;
++class  QByteArray;
++class  ScreenshotWriter;
++class  SoundManager;
++class  NgWeatherAudio;
++class  NgWeatherClient;
++class NgWorldRain;
++class NgSignalBeams;
++class NgDieselExhaust;
++class NgWheelSnow;
++namespace ngarc { class ArcEffect; }
++namespace ngmirror { class Effect; }
++namespace ngturnout { class Visuals; }
++namespace ngseason {class TreeIndex;}
++class  StationsHandler;
++class  Sun;
++class  TcpClient;
++class  TrafficLightsHandler;
++class  TrainLabelsHandler;
++class  UpdateViewerHandler;
++class  UpdateControlToServerHandler;
++class  VehiclesHandler;
++class  WorldCulling;
++namespace ngroof { class Index; }
++
++namespace vsg
++{
++
++class AmbientLight;
++class Camera;
++class CommandGraph;
++class Group;
++class LookAt;
++class Node;
++class Options;
++class RegionOfInterest;
++class ShadowSettings;
++class View;
++class Viewer;
++class Window;
++class WindowTraits;
++
++}
++
++//------------------------------------------------------------------------------
++//
++//------------------------------------------------------------------------------
++class RouteViewer final : public QObject
++{
++    Q_OBJECT
++
++public:
++    explicit RouteViewer(QObject* parent = nullptr);
++    ~RouteViewer();
++
++    void initialize(int argc, char* argv[]);
++
++    int run();
++
++private:
++    void loadSettings();
++    void loadNetworkSettings(CfgReader& cfg, const QString& section);
++    void loadLoggerSettings(CfgReader& cfg, const QString& section);
++    void loadModelsSettings(CfgReader& cfg, const QString& section);
++    void loadStationsTextSettings(CfgReader& cfg, const QString& section);
++    void loadTrainLabelsTextSettings(CfgReader& cfg, const QString& section);
++    void loadWindowSettings(CfgReader& cfg, const QString& section);
++    void loadHUDSettings(CfgReader& cfg, const QString& section);
++    void loadLightSettings(CfgReader& cfg, const QString& section);
++    void loadCameraSettings(CfgReader& cfg, const QString& section);
++    void loadFreeCameraSettings(CfgReader& cfg, const QString& section);
++    void loadCabineCameraSettings(CfgReader& cfg, const QString& section);
++    void loadExternalCameraSettings(CfgReader& cfg, const QString& section);
++    void loadFollowCameraSettings(CfgReader& cfg, const QString& section);
++
++    void configureLogLevel() const;
++
++    void overrideSettingsByCommandLine(int argc, char* argv[]);
++
++    void initVsgOptions();
++    void initWindowTraits();
++    void initWindow(bool try_screenNum_exception = true);
++    void initCamera();
++    void initScenegraph();
++
++    void initLights();
++    void configureShaders();
++
++    void initView();
++    void initCommandGraph();
++    void initViewer();
++
++    void initTcpClient();
++
++    bool loadRoute();
++
++private slots:
++    void slotRecvLogMessage(QString msg);
++
++    void slotConnectedToSimulator();
++    void beginSubscriptionsIfReady();
++    void requireFreshStart(const char* reason);
++    void tickReconnect();
++
++    void slotGetRouteInfoData(QByteArray &data);
++
++    void slotGetSignalsData(QByteArray &sig_data);
++
++    void slotGetStationsData(QByteArray &stations_data);
++
++    void slotGetVehicleInfoData(QByteArray &data);
++
++    void slotGetTrainsData(QByteArray &data);
++
++    void slotUpdated();
++
++private:
++    bool  is_ready = false;
++    bool  is_connection_abandoned = false;
++    bool  is_route = false;
++    bool  is_signals = false;
++    bool  is_stations = false;
++    bool  is_vehicles = false;
++
++    bool ngEverConnected = false;
++    bool ngRecovering = false;
++    bool ngFreshStartRequired = false;
++    bool ngRouteVerified = false, ngStationsVerified = false, ngSignalsVerified = false, ngVehiclesVerified = false;
++    bool ngSubscriptionsSent = false;
++    bool ngTopologyVerified = false;
++    QByteArray ngRouteIdentity, ngStationsIdentity, ngVehiclesIdentity;
++    std::chrono::steady_clock::time_point ngHandshakeStarted{};
++    UpdateControlToServerHandler* ngControlHandler = nullptr;
++
++    settings_t settings;
++    ngmemory::Policy ngMemoryPolicy;
++
++    vsg::ref_ptr<GUIParams>            GUIparams;
++    vsg::ref_ptr<UpdateViewerHandler>  upd_viewer_handler;
++
++    std::unique_ptr<TcpClient>             tcp_client;
++    std::unique_ptr<SoundManager>          sound_manager;
++    std::unique_ptr<NgWeatherAudio>        ngWeatherAudio;
++    std::unique_ptr<NgWeatherClient>       ngWeatherClient;
++    std::unique_ptr<NgWorldRain> ngWorldRain;
++    std::unique_ptr<NgSignalBeams> ngSignalBeams;
++    std::unique_ptr<NgWorldRain> ngWorldLeaves;
++    std::unique_ptr<NgDieselExhaust> ngDieselExhaust;
++    std::unique_ptr<NgWheelSnow> ngWheelSnow;
++    std::unique_ptr<ngarc::ArcEffect> ngArc;
++    std::unique_ptr<ngmirror::Effect> ngMirrors;
++    std::unique_ptr<ngturnout::Visuals> ngTurnouts;
++    std::unique_ptr<ngseason::TreeIndex> ngTrees;
++    vsg::ref_ptr<vsg::vec4Array> ngSeasonState;
+     std::array<vsg::ref_ptr<vsg::Options>,12> ngSeasonOptions;
+     std::array<vsg::ref_ptr<vsg::Options>,3> ngPuddleOptions;
+-    float puddleCoverage=0.f; int previousPuddleBand=-1;
+-    std::unique_ptr<ScreenshotWriter>      screenshot_writer;
+-    std::unique_ptr<StationsHandler>       stations_handler;
+-    std::unique_ptr<TrafficLightsHandler>  traffic_lights_handler;
+-    std::unique_ptr<TrainLabelsHandler>    train_labels_handler;
+-    std::unique_ptr<VehiclesHandler>       vehicles_handler;
++    float puddleCoverage=0.f; int previousPuddleBand=-1;
++    std::unique_ptr<ScreenshotWriter>      screenshot_writer;
++    std::unique_ptr<StationsHandler>       stations_handler;
++    std::unique_ptr<TrafficLightsHandler>  traffic_lights_handler;
++    std::unique_ptr<TrainLabelsHandler>    train_labels_handler;
++    std::unique_ptr<VehiclesHandler>       vehicles_handler;
+     std::unique_ptr<NewSkybox>             skybox;
+-    ngskyglow::State ngSkyGlow; int previousSkyGlowBand=-1; size_t previousLeafSources=std::numeric_limits<size_t>::max();
+-
+-    vsg::ref_ptr<vsg::Options>       options;
+-    vsg::ref_ptr<vsg::Options>       ngTrackOptions;
+-    vsg::ref_ptr<vsg::vec4Value>     ngEnvironment;
+-    std::unique_ptr<ngroof::Index> ngRoofExposure;
+-    vsg::ref_ptr<vsg::WindowTraits>  windowTraits;
+-    vsg::ref_ptr<vsg::Window>        window;
+-    vsg::ref_ptr<vsg::LookAt>        lookAt;
+-    vsg::ref_ptr<vsg::Camera>        camera;
+-    vsg::ref_ptr<vsg::View>          view;
+-    vsg::ref_ptr<vsg::CommandGraph>  commandGraph;
+-    vsg::ref_ptr<vsg::Viewer>        viewer;
+-
+-    vsg::ref_ptr<vsg::Group>             root;
+-    vsg::ref_ptr<vsg::ShadowSettings>    shadowSettings;
+-    vsg::ref_ptr<vsg::RegionOfInterest>  shadow_region;
+-    vsg::ref_ptr<Sun>                    sun;
+-    vsg::ref_ptr<WorldCulling>           world_culling;
+-
+-    /// Подключённый в сцену узел подписей поездов (для удаления при пересоздании)
+-    vsg::ref_ptr<vsg::Node>              train_labels_node;
+-
+-    void checkPhysicalDeviceProperties();
+-};
+-
+-#endif // ROUTE_VIEWER_H
++    ngskyglow::State ngSkyGlow; int previousSkyGlowBand=-1; size_t previousLeafSources=std::numeric_limits<size_t>::max();
++
++    vsg::ref_ptr<vsg::Options>       options;
++    vsg::ref_ptr<vsg::Options>       ngTrackOptions;
++    vsg::ref_ptr<vsg::vec4Value>     ngEnvironment;
++    std::unique_ptr<ngroof::Index> ngRoofExposure;
++    vsg::ref_ptr<vsg::WindowTraits>  windowTraits;
++    vsg::ref_ptr<vsg::Window>        window;
++    vsg::ref_ptr<vsg::LookAt>        lookAt;
++    vsg::ref_ptr<vsg::Camera>        camera;
++    vsg::ref_ptr<vsg::View>          view;
++    vsg::ref_ptr<vsg::CommandGraph>  commandGraph;
++    vsg::ref_ptr<vsg::Viewer>        viewer;
++
++    vsg::ref_ptr<vsg::Group>             root;
++    vsg::ref_ptr<vsg::ShadowSettings>    shadowSettings;
++    vsg::ref_ptr<vsg::RegionOfInterest>  shadow_region;
++    vsg::ref_ptr<Sun>                    sun;
++    vsg::ref_ptr<WorldCulling>           world_culling;
++
++    /// Подключённый в сцену узел подписей поездов (для удаления при пересоздании)
++    vsg::ref_ptr<vsg::Node>              train_labels_node;
++
++    void checkPhysicalDeviceProperties();
++};
++
++#endif // ROUTE_VIEWER_H
+--- a/viewer/include/TrafficLightsHandler.h
++++ b/viewer/include/TrafficLightsHandler.h
+@@ -9,8 +9,8 @@
+ #include <QObject>
+ #include <QString>
+ 
+-#include <string>
+-#include <map>
++#include <string>
++#include <map>
+ #include "NgSignalLens.h"
+ 
+ class WorldCulling;
+@@ -32,7 +32,8 @@
+ public:
+     explicit TrafficLightsHandler(QObject* parent = nullptr);
+ 
+-    void step(float t, float dt);
++    void step(float t, float dt);
++    bool refreshSnapshot(QByteArray& data);
+     ngsignal::Beams visibleBeams(vsg::dvec3 eye,vsg::dvec3 forward,double range,size_t max) const;
+ 
+     bool load(QByteArray& data, const std::string& route_dir_full_path,
+@@ -50,8 +51,8 @@
+     QMap<QString, TrafficLight*> traffic_lights_fwd;
+     QMap<QString, TrafficLight*> traffic_lights_bwd;
+ 
+-    // Only verified signal geometry, indexed once per route, no full-route scan per frame.
+-    std::map<std::pair<int,int>,std::vector<TrafficLight*>> beam_grid;
++    // Only verified signal geometry, indexed once per route, no full-route scan per frame.
++    std::map<std::pair<int,int>,std::vector<TrafficLight*>> beam_grid;
+     std::string models_dir;
+     std::string animations_dir;
+ 
+--- a/viewer/include/UpdateControlToServerHandler.h
++++ b/viewer/include/UpdateControlToServerHandler.h
+@@ -23,6 +23,15 @@
+     void apply(vsg::FocusOutEvent& focusOut) override;
+     void changeCurrentVehicle(int current_idx, int controlled_idx, int cabine_idx);
+     void setNeedDebugMsg(bool is_needed);
++    void suspendManualControl() noexcept { _manual_enabled=false; _awaiting_ack=false; _pressed_keys.clear(); }
++    void resumeManualControl() noexcept {
++        if (!_manual_enabled){_manual_enabled=true;_awaiting_ack=true;}
++        _pressed_keys.clear();
++    }
++    void observeControlAck(int controlled) noexcept {
++        if (_manual_enabled && _awaiting_ack && controlled == _controlled_idx) _awaiting_ack=false;
++    }
++    bool manualControlEnabled() const noexcept { return _manual_enabled && !_awaiting_ack; }
+ 
+     void setSpeedFactor(int speed_factor);
+ 
+@@ -38,6 +47,8 @@
+     std::uint16_t _controlled_idx = 0;
+     std::uint16_t _controlled_cabine_idx = 0;
+     bool _is_needed_debug_msg = false;
++    bool _manual_enabled=true;
++    bool _awaiting_ack=false;
+     std::set<std::uint16_t> _pressed_keys = {};
+ };
+ 
+--- a/viewer/include/VehiclesHandler.h
++++ b/viewer/include/VehiclesHandler.h
+@@ -1,226 +1,234 @@
+-#pragma once
+-#ifndef VEHICLES_HANDLER_H
+-#define VEHICLES_HANDLER_H
+-
+-#include <simulator-info-struct.h>
+-#include <simulator-update-struct.h>
+-#include <autopilot-timetable.h>
+-#include <VehicleExterior.h>
+-#include <EvidenceControlIntent.h>
+-#include "NgWeatherAudioMix.h"
+-
+-#include <vsg/core/ref_ptr.h>
+-#include <vsg/nodes/Group.h>
+-
+-#include <QObject>
+-#include <QString>
+-#include <QMap>
+-#include <QMutex>
+-
+-#include <array>
+-#include <atomic>
+-#include <chrono>
+-#include <vector>
+-
+-struct settings_t;
+-class SoundManager;
+-
+-class QByteArray;
+-
+-namespace vsg
+-{
+-    class Options;
+-    class Viewer;
+-}
+-
+-//------------------------------------------------------------------------------
+-//
+-//------------------------------------------------------------------------------
+-class VehiclesHandler final : public QObject
+-{
+-    Q_OBJECT
+-
+-public:
+-    VehiclesHandler(const settings_t& settings, SoundManager* sound_manager, QObject* parent = nullptr);
+-
+-    /// Get scene group
+-    vsg::ref_ptr<vsg::Group> getExterior() const noexcept;
+-
+-    /// Info about current vehicle exterior
+-    VehicleExterior* getCurrentVehicle();
+-    int getCurrentVehicleIndex() const noexcept;
+-    int getControlledVehicleIndex() const noexcept;
+-    ngweather::CabSound ngCriticalCabSound() noexcept {
+-        if(!isUpdated())return ngweather::CabSound::Unknown;
+-        auto inspect=[&](int idx){
+-            if(idx<0||std::size_t(idx)>=vehicles.size()||std::size_t(idx)>=state_front.vehicles.size())
+-                return ngweather::CabSound::Unknown;
+-            auto& v=vehicles[idx];
+-            const auto& analog=state_front.vehicles[idx].analogSignal;
+-            auto status=ngweather::signalState(v.ngPrioritySoundSignals,v.ngPriorityEpkMapped,analog);
+-            for(auto& shot:v.ngPriorityOneShots)if(shot.step(analog))status=ngweather::CabSound::Active;
+-            return status;
+-        };
+-        // Include both the currently viewed locomotive and the controlled locomotive.
+-        const auto active=inspect(cur_vehicle);
+-        if(controlled_vehicle==cur_vehicle)return active;
+-        return ngweather::mergeCabSound(active,inspect(controlled_vehicle));
+-    }
+-    int evidenceControl() const noexcept;
+-    void noteEvidenceControlInput(int controlled) noexcept;
+-    quint64 evidencePositionSequence() const noexcept { return pos_write.load(std::memory_order_acquire); }
+-    QString evidenceTrainName(int controlled) const;
+-    int evidenceEpkState(int controlled,int& cab) const noexcept;
+-    EvidenceDrivingMode evidenceDrivingMode(int controlled) const noexcept;
+-    QString evidenceModel(int controlled) const;
+-    autopilot_timetable_t evidenceTimetable(int controlled) const;
+-    void resetEvidenceControl() noexcept { evidenceControlTimestamp={};evidenceRequestedVehicle=-1; }
+-    int getCurrentTrainIndex() const noexcept;
+-
+-    bool isUpdated() const noexcept;
+-
+-    int getSpeedFactor() const noexcept;
+-
+-    simulator_time_t* getDateTime();
+-
+-    QString getDebugMessage() const noexcept;
+-
+-    void step(double t, double dt);
+-
+-    bool selectNextTrain() noexcept;
+-    bool selectPrevTrain() noexcept;
+-    bool selectNextVehicle() noexcept;
+-    bool selectPrevVehicle() noexcept;
+-
+-    bool selectControlVehicle() noexcept;
+-    bool returnToControlledVehicle() noexcept;
+-
+-    bool load(
+-        QByteArray& data,
+-        const settings_t& settings,
+-        vsg::ref_ptr<vsg::Options> options
+-    );
+-
+-    void setWeakCabCulling(bool active) noexcept { ngWeakCabCulling=active; }
+-    void updateWeakCabCulling(const vsg::dvec3& eye);
+-    bool weakCabCullingEnabled() const noexcept { return ngWeakCabCulling; }
+-    const std::vector<float>* ngVehicleAnalog(std::size_t i) const noexcept {
+-        return isUpdated()&&i<vehicles.size()&&i<state_front.vehicles.size()?&state_front.vehicles[i].analogSignal:nullptr;
+-    }
+-    void set_camera_pos(const vsg::dvec3* camera_pos) noexcept { this->camera_pos = camera_pos; }
+-
+-    /// Получить данные о графике движения, если таковые имеются в текущей ПЕ
+-    autopilot_timetable_t getTimetable()
+-    {
+-        autopilot_timetable_t timetable;
+-
+-        if (cur_vehicle >= 0
+-            && static_cast<size_t>(cur_vehicle) < state_front.vehicles.size()
+-            && !state_front.vehicles[cur_vehicle].timetableData.isEmpty())
+-        {
+-            timetable.deserialize(state_front.vehicles[cur_vehicle].timetableData);
+-        }
+-
+-        return timetable;
+-    }
+-
+-    const std::vector<simulator_train_update_t>& getTrainsInfo() const
+-    {
+-        return update_trains.trains;
+-    }
+-
+-    const simulator_vehicles_info_t& getVehiclesInfo() const
+-    {
+-        return vehicles_info;
+-    }
+-
+-    void setCurrentVehicle(int vehicle_idx);
+-
+-    const std::vector<VehicleExterior>& getVehicles() const
+-    {
+-        return vehicles;
+-    }
+-
+-    /// Получить профиль пути поезда по его индексу (train_id)
+-    bool getTrainProfile(int train_id, simulator_train_profile_update_t& out) const;
+-
+-public slots:
+-    void slotGetTrainsData(QByteArray& data);
+-    void slotGetVehiclesPosData(QByteArray& data);
+-    void slotGetVehiclesStateData(QByteArray& data);
+-    void slotGetVehicleControlled(QByteArray& data);
+-    void slotGetTrainProfileData(QByteArray& data);
+-
+-signals:
+-    void updated();
+-
+-private:
+-    void updateDebugString();
+-
+-    /// Advance interpolation read head when client_time catches up
+-    void advanceInterpolation(double client_time);
+-
+-private:
+-    SoundManager* sound_manager;
+-    const vsg::dvec3* camera_pos = nullptr;
++#pragma once
++#ifndef VEHICLES_HANDLER_H
++#define VEHICLES_HANDLER_H
++
++#include <simulator-info-struct.h>
++#include <simulator-update-struct.h>
++#include <autopilot-timetable.h>
++#include <VehicleExterior.h>
++#include <EvidenceControlIntent.h>
++#include "NgWeatherAudioMix.h"
++
++#include <vsg/core/ref_ptr.h>
++#include <vsg/nodes/Group.h>
++
++#include <QObject>
++#include <QString>
++#include <QMap>
++#include <QMutex>
++
++#include <array>
++#include <atomic>
++#include <chrono>
++#include <vector>
++
++struct settings_t;
++class SoundManager;
++
++class QByteArray;
++
++namespace vsg
++{
++    class Options;
++    class Viewer;
++}
++
++//------------------------------------------------------------------------------
++//
++//------------------------------------------------------------------------------
++class VehiclesHandler final : public QObject
++{
++    Q_OBJECT
++
++public:
++    VehiclesHandler(const settings_t& settings, SoundManager* sound_manager, QObject* parent = nullptr);
++
++    /// Get scene group
++    vsg::ref_ptr<vsg::Group> getExterior() const noexcept;
++
++    /// Info about current vehicle exterior
++    VehicleExterior* getCurrentVehicle();
++    int getCurrentVehicleIndex() const noexcept;
++    int getControlledVehicleIndex() const noexcept;
++    ngweather::CabSound ngCriticalCabSound() noexcept {
++        if(!isUpdated())return ngweather::CabSound::Unknown;
++        auto inspect=[&](int idx){
++            if(idx<0||std::size_t(idx)>=vehicles.size()||std::size_t(idx)>=state_front.vehicles.size())
++                return ngweather::CabSound::Unknown;
++            auto& v=vehicles[idx];
++            const auto& analog=state_front.vehicles[idx].analogSignal;
++            auto status=ngweather::signalState(v.ngPrioritySoundSignals,v.ngPriorityEpkMapped,analog);
++            for(auto& shot:v.ngPriorityOneShots)if(shot.step(analog))status=ngweather::CabSound::Active;
++            return status;
++        };
++        // Include both the currently viewed locomotive and the controlled locomotive.
++        const auto active=inspect(cur_vehicle);
++        if(controlled_vehicle==cur_vehicle)return active;
++        return ngweather::mergeCabSound(active,inspect(controlled_vehicle));
++    }
++    int evidenceControl() const noexcept;
++    void noteEvidenceControlInput(int controlled) noexcept;
++    quint64 evidencePositionSequence() const noexcept { return pos_write.load(std::memory_order_acquire); }
++    QString evidenceTrainName(int controlled) const;
++    int evidenceEpkState(int controlled,int& cab) const noexcept;
++    EvidenceDrivingMode evidenceDrivingMode(int controlled) const noexcept;
++    QString evidenceModel(int controlled) const;
++    autopilot_timetable_t evidenceTimetable(int controlled) const;
++    void resetEvidenceControl() noexcept { evidenceControlTimestamp={};evidenceRequestedVehicle=-1; }
++    int getCurrentTrainIndex() const noexcept;
++
++    bool isUpdated() const noexcept;
++    void resetForReconnect() noexcept;
++    void acceptFreshUpdates() noexcept { accept_updates=true; }
++    bool reconnectTimeRewound() const noexcept { return reconnect_time_rewound; }
++
++    int getSpeedFactor() const noexcept;
++
++    simulator_time_t* getDateTime();
++
++    QString getDebugMessage() const noexcept;
++
++    void step(double t, double dt);
++
++    bool selectNextTrain() noexcept;
++    bool selectPrevTrain() noexcept;
++    bool selectNextVehicle() noexcept;
++    bool selectPrevVehicle() noexcept;
++
++    bool selectControlVehicle() noexcept;
++    bool returnToControlledVehicle() noexcept;
++
++    bool load(
++        QByteArray& data,
++        const settings_t& settings,
++        vsg::ref_ptr<vsg::Options> options
++    );
++
++    void setWeakCabCulling(bool active) noexcept { ngWeakCabCulling=active; }
++    void updateWeakCabCulling(const vsg::dvec3& eye);
++    bool weakCabCullingEnabled() const noexcept { return ngWeakCabCulling; }
++    const std::vector<float>* ngVehicleAnalog(std::size_t i) const noexcept {
++        return isUpdated()&&i<vehicles.size()&&i<state_front.vehicles.size()?&state_front.vehicles[i].analogSignal:nullptr;
++    }
++    void set_camera_pos(const vsg::dvec3* camera_pos) noexcept { this->camera_pos = camera_pos; }
++
++    /// Получить данные о графике движения, если таковые имеются в текущей ПЕ
++    autopilot_timetable_t getTimetable()
++    {
++        autopilot_timetable_t timetable;
++
++        if (cur_vehicle >= 0
++            && static_cast<size_t>(cur_vehicle) < state_front.vehicles.size()
++            && !state_front.vehicles[cur_vehicle].timetableData.isEmpty())
++        {
++            timetable.deserialize(state_front.vehicles[cur_vehicle].timetableData);
++        }
++
++        return timetable;
++    }
++
++    const std::vector<simulator_train_update_t>& getTrainsInfo() const
++    {
++        return update_trains.trains;
++    }
++
++    const simulator_vehicles_info_t& getVehiclesInfo() const
++    {
++        return vehicles_info;
++    }
++
++    void setCurrentVehicle(int vehicle_idx);
++
++    const std::vector<VehicleExterior>& getVehicles() const
++    {
++        return vehicles;
++    }
++
++    /// Получить профиль пути поезда по его индексу (train_id)
++    bool getTrainProfile(int train_id, simulator_train_profile_update_t& out) const;
++
++public slots:
++    void slotGetTrainsData(QByteArray& data);
++    void slotGetVehiclesPosData(QByteArray& data);
++    void slotGetVehiclesStateData(QByteArray& data);
++    void slotGetVehicleControlled(QByteArray& data);
++    void slotGetTrainProfileData(QByteArray& data);
++
++signals:
++    void updated();
++
++private:
++    void updateDebugString();
++
++    /// Advance interpolation read head when client_time catches up
++    void advanceInterpolation(double client_time);
++
++private:
++    SoundManager* sound_manager;
++    const vsg::dvec3* camera_pos = nullptr;
+     bool ngWeakCabCulling=false;
+     struct NgSoundPose {vsg::dvec3 position{},orth{},up{};bool ready=false;};
+-    std::vector<NgSoundPose> ngSoundPoses;
+-    std::vector<std::size_t> ngCabGateVehicles;
+-    std::size_t ngLastVisibleCabGates=static_cast<std::size_t>(-1);
+-    std::chrono::steady_clock::time_point ngLastCabGateLog{};
+-
+-    /// Position data SPSC ring buffer (network thread writes, render thread reads)
+-    /// Writer and reader always access different slots — no lock needed,
+-    /// only pos_write/pos_count are atomic so the reader sees new data.
+-    static constexpr size_t POS_BUF_SIZE = 8;
+-    std::array<simulator_update_pos_t, POS_BUF_SIZE> pos_buf;
+-    std::atomic<size_t> pos_write{0};  ///< Next write slot
+-    std::atomic<size_t> pos_count{0};  ///< Frames received (saturates at POS_BUF_SIZE)
+-    size_t pos_read = 0;               ///< Current interpolation target (render thread only)
+-    size_t pos_read_prev = 0;          ///< Previous frame for interpolation (render thread only)
+-
+-    std::atomic<double> ref_time{0.0};
+-    std::atomic<double> time_difference{0.0};
+-    double settings_delay = 0.17;
+-
+-    /// Data about trains, received from server
+-    simulator_trains_update_t update_trains;
+-
+-    /// Path profiles of trains, received from server (key = train_id)
+-    mutable QMutex profiles_mutex;
+-    QMap<int, simulator_train_profile_update_t> train_profiles;
+-
+-    /// Vehicle state double buffer
+-    simulator_vehicles_update_t state_front;
+-    simulator_vehicles_update_t state_back;
+-    std::atomic<bool> is_new_state{false};
+-
+-    /// Data about vehicles, received from server
+-    simulator_vehicles_info_t vehicles_info;
+-
+-    /// Debug strings for controlled and current vehicles
+-    simulator_vehicle_controlled_update_t vehicle_controlled;
+-    std::chrono::steady_clock::time_point evidenceControlTimestamp{};
+-    int evidenceRequestedVehicle=-1;
+-
+-    /// Updated status
+-    bool is_updated = false;
+-
+-    /// Vehicle number which is a referenced for camera
+-    int cur_vehicle = 0;
+-
+-    /// Vehicle number which is contorolled by user
+-    int controlled_vehicle = 0;
+-
+-    /// Debug message for current and controlled vehicles from server
+-    QString debug_message;
+-
+-    /// Train exterior scene group
+-    vsg::ref_ptr<vsg::Group> vehicles_node = vsg::Group::create();
+-
+-    /// Info about vehicles exterior
+-    std::vector<VehicleExterior> vehicles;
+-};
+-
+-#endif // VEHICLES_HANDLER_H
++    std::vector<NgSoundPose> ngSoundPoses;
++    std::vector<std::size_t> ngCabGateVehicles;
++    std::size_t ngLastVisibleCabGates=static_cast<std::size_t>(-1);
++    std::chrono::steady_clock::time_point ngLastCabGateLog{};
++
++    /// Position data SPSC ring buffer (network thread writes, render thread reads)
++    /// Writer and reader always access different slots — no lock needed,
++    /// only pos_write/pos_count are atomic so the reader sees new data.
++    static constexpr size_t POS_BUF_SIZE = 8;
++    std::array<simulator_update_pos_t, POS_BUF_SIZE> pos_buf;
++    std::atomic<size_t> pos_write{0};  ///< Next write slot
++    std::atomic<size_t> pos_count{0};  ///< Frames received (saturates at POS_BUF_SIZE)
++    size_t pos_read = 0;               ///< Current interpolation target (render thread only)
++    size_t pos_read_prev = 0;          ///< Previous frame for interpolation (render thread only)
++
++    std::atomic<double> ref_time{0.0};
++    std::atomic<double> time_difference{0.0};
++    double settings_delay = 0.17;
++
++    /// Data about trains, received from server
++    simulator_trains_update_t update_trains;
++
++    /// Path profiles of trains, received from server (key = train_id)
++    mutable QMutex profiles_mutex;
++    QMap<int, simulator_train_profile_update_t> train_profiles;
++
++    /// Vehicle state double buffer
++    simulator_vehicles_update_t state_front;
++    simulator_vehicles_update_t state_back;
++    std::atomic<bool> is_new_state{false};
++    bool accept_updates = false;
++    bool fresh_state_received = false;
++    bool fresh_trains_received = false;
++    bool reconnect_time_rewound = false;
++    double last_simulation_time = -1.0;
++
++    /// Data about vehicles, received from server
++    simulator_vehicles_info_t vehicles_info;
++
++    /// Debug strings for controlled and current vehicles
++    simulator_vehicle_controlled_update_t vehicle_controlled;
++    std::chrono::steady_clock::time_point evidenceControlTimestamp{};
++    int evidenceRequestedVehicle=-1;
++
++    /// Updated status
++    bool is_updated = false;
++
++    /// Vehicle number which is a referenced for camera
++    int cur_vehicle = 0;
++
++    /// Vehicle number which is contorolled by user
++    int controlled_vehicle = 0;
++
++    /// Debug message for current and controlled vehicles from server
++    QString debug_message;
++
++    /// Train exterior scene group
++    vsg::ref_ptr<vsg::Group> vehicles_node = vsg::Group::create();
++
++    /// Info about vehicles exterior
++    std::vector<VehicleExterior> vehicles;
++};
++
++#endif // VEHICLES_HANDLER_H
+--- a/viewer/src/RouteViewer.cpp
++++ b/viewer/src/RouteViewer.cpp
+@@ -1,3 +1,5 @@
++#include <QDataStream>
++#include <QIODevice>
+ #include "RouteViewer.h"
+ 
+ #include <algorithm>
+@@ -390,6 +392,7 @@
+             }
+ 
+             QApplication::processEvents();
++            tickReconnect();
+             viewer->handleEvents();
+             viewer->update();
+             if(ngTurnouts&&ngTurnouts->hasBindings()){const auto now=clock::now();if(lookAt)ngTurnouts->tick(std::chrono::duration<double>(now-lastTurnoutUpdate).count(),lookAt->eye,viewer);lastTurnoutUpdate=now;}
+@@ -650,7 +653,7 @@
+                     }
+                     // Share the local terrain data with falling snow; no extra map
+                     // work in stationary clear winter or beyond the visible area.
+-                    const int collisionQuality=(!activePrecip&&!wheelPowderNearby&&daytimeLeaves)?0:settings.ng_weather_quality;
++                    const int collisionQuality=(!activePrecip&&!wheelPowderNearby&&daytimeLeaves)?0:settings.ng_weather_quality;
+                     blockers=ngRoofExposure?&ngRoofExposure->snowHeights(lookAt->eye,collisionQuality,activePrecip||daytimeLeaves||wheelPowderNearby):nullptr;
+                     if(vehicles_handler)ngWorldRain->prepareSnowVehicles(vehicles_handler->getVehicles(),lookAt->eye,(activePrecip||daytimeLeaves)&&!(blockers&&blockers->cameraBelow));
+                     if(activePrecip||daytimeLeaves){
+@@ -1614,6 +1617,7 @@
+         if(vehicles_handler)vehicles_handler->noteEvidenceControlInput(idx);
+     });
+ 
++    ngControlHandler = upd_server_control.get();
+     upd_viewer_handler = UpdateViewerHandler::create(
+         upd_server_control,
+         camera,
+@@ -1707,15 +1711,44 @@
+ 
+     connect(tcp_client.get(), &TcpClient::connected, this, &RouteViewer::slotConnectedToSimulator);
+     connect(tcp_client.get(), &TcpClient::disconnected, this, [this](){
+-        if(vehicles_handler)vehicles_handler->resetEvidenceControl();
+-        if(ngTurnouts)ngTurnouts->disconnect();
++        ngRecovering = true;
++        ngRouteVerified = ngStationsVerified = ngSignalsVerified = ngVehiclesVerified = false;
++        ngSubscriptionsSent = ngTopologyVerified = false;
++        tcp_client->setCommandsEnabled(false);
++        if (ngControlHandler) ngControlHandler->suspendManualControl();
++        if (vehicles_handler) vehicles_handler->resetForReconnect();
++        if (ngTurnouts) ngTurnouts->disconnect();
++        GUIparams->status = QString::fromUtf8("\u041f\u043e\u0442\u0435\u0440\u044f\u043d\u0430 \u0441\u0432\u044f\u0437\u044c. \u041f\u0435\u0440\u0435\u043f\u043e\u0434\u043a\u043b\u044e\u0447\u0435\u043d\u0438\u0435...");
++        LOG_INFO("NG reconnect: input suspended; old frames cleared");
+     });
+     connect(tcp_client.get(), &TcpClient::setRouteInfo, this, &RouteViewer::slotGetRouteInfoData);
+-    connect(tcp_client.get(), &TcpClient::setTopologyData, this, [this](QByteArray& data){if(ngTurnouts)ngTurnouts->snapshot(data);});
+-    connect(tcp_client.get(), &TcpClient::setSwitchState, this, [this](QByteArray& data){if(ngTurnouts)ngTurnouts->event(data);});
++    connect(tcp_client.get(), &TcpClient::setTopologyData, this, [this](QByteArray& data){
++        if(!ngRouteVerified || ngFreshStartRequired)return;
++        if(ngTurnouts && ngTurnouts->hasBindings()){
++            std::map<QString,ngturnout::State> states;
++            std::map<QString,ngturnout::Ends> ends;
++            if(!ngturnout::readSnapshot(data,states,ends)){
++                requireFreshStart("invalid topology snapshot");
++                return;
++            }
++            ngTurnouts->snapshot(data);
++        }
++        ngTopologyVerified=true;
++        beginSubscriptionsIfReady();
++    });
++    connect(tcp_client.get(), &TcpClient::setSwitchState, this, [this](QByteArray& data){if(ngRouteVerified && !ngFreshStartRequired && ngTurnouts)ngTurnouts->event(data);});
+     connect(tcp_client.get(), &TcpClient::setSignalsData, this, &RouteViewer::slotGetSignalsData);
+     connect(tcp_client.get(), &TcpClient::setStationsData, this, &RouteViewer::slotGetStationsData);
+     connect(tcp_client.get(), &TcpClient::setVehiclesInfo, this, &RouteViewer::slotGetVehicleInfoData);
++    connect(tcp_client.get(), &TcpClient::setVehicleControlled, this, [this](QByteArray& data){
++        if(!ngSubscriptionsSent || !vehicles_handler->isUpdated() || !ngControlHandler)return;
++        QDataStream ds(&data,QIODevice::ReadOnly);
++        int current=-1,controlled=-1;
++        QString currentMsg,controlledMsg;
++        ds>>current>>currentMsg>>controlled>>controlledMsg;
++        if(ds.status()==QDataStream::Ok)
++            ngControlHandler->observeControlAck(controlled);
++    });
+     connect(tcp_client.get(), &TcpClient::sendLogMessage, this, &RouteViewer::slotRecvLogMessage);
+     connect(tcp_client.get(), &TcpClient::connectionAbandoned, this, [this]() {
+         LOG_ERROR("Connection to simulator abandoned — exiting viewer");
+@@ -1844,7 +1877,7 @@
+     LOG_INFO("NG track-specific filtering: %u model definitions",ngTrackCount);
+     LOG_INFO("NG selected puddle surfaces: %u models, %llu placements",ngPuddleCount,(unsigned long long)ngPuddlePlacementCount);
+     LOG_INFO("NG verified seasonal atlases: %u TBB track models, %u conifer aliases",ngTbbCount,ngConiferAtlasCount);
+-    LOG_INFO("NG autumn leaf index: %llu verified tree placements, %llu shared canopy instances",(unsigned long long)ngTrees->placements(),(unsigned long long)ngTrees->crowns());
++    LOG_INFO("NG autumn leaf index: %llu verified tree placements, %llu shared canopy instances",(unsigned long long)ngTrees->placements(),(unsigned long long)ngTrees->crowns());
+     LOG_INFO("NG rain shelter index: %llu candidate route placements",(unsigned long long)ngRoofExposure->stats().placements);
+     LOG_INFO("NG snow terrain index: %llu verified ground placements",(unsigned long long)ngRoofExposure->terrainPlacements());
+     route.object_ref.clear();
+@@ -1859,7 +1892,7 @@
+ void RouteViewer::slotRecvLogMessage(QString msg)
+ {
+     LOG_INFO("%s", msg.toStdString().c_str());
+-    GUIparams->status = msg;
++    if (!ngFreshStartRequired) GUIparams->status = msg;
+ }
+ 
+ //------------------------------------------------------------------------------
+@@ -1867,40 +1900,81 @@
+ //------------------------------------------------------------------------------
+ void RouteViewer::slotConnectedToSimulator()
+ {
++    if(ngFreshStartRequired) return;
++    ngRecovering = ngRecovering || ngEverConnected;
++    ngEverConnected = true;
++    ngRouteVerified = ngStationsVerified = ngSignalsVerified = ngVehiclesVerified = false;
++    ngSubscriptionsSent = ngTopologyVerified = false;
++    ngHandshakeStarted = std::chrono::steady_clock::now();
++    tcp_client->setCommandsEnabled(false);
+     LOG_INFO("Connected to server...OK");
+     LOG_INFO("Send request for route info");
+     tcp_client->sendRequest(STYPE_REQUEST_ROUTE_INFO);
++    GUIparams->status = QString::fromUtf8("\u0421\u0432\u044f\u0437\u044c \u0435\u0441\u0442\u044c. \u041f\u0440\u043e\u0432\u0435\u0440\u043a\u0430 \u0441\u0435\u0430\u043d\u0441\u0430...");
++}
++
++void RouteViewer::requireFreshStart(const char* reason)
++{
++    if(ngFreshStartRequired)return;
++    ngFreshStartRequired = true;
++    ngRecovering = false;
++    tcp_client->setCommandsEnabled(false);
++    if(ngControlHandler)ngControlHandler->suspendManualControl();
++    if(vehicles_handler)vehicles_handler->resetForReconnect();
++    if(ngTurnouts)ngTurnouts->disconnect();
++    tcp_client->stopReconnect();
++    LOG_ERROR("NG reconnect: restart required: %s", reason);
++    GUIparams->status = QString::fromUtf8("\u0421\u0435\u0430\u043d\u0441 \u0438\u0437\u043c\u0435\u043d\u0438\u043b\u0441\u044f. \u041f\u0435\u0440\u0435\u0437\u0430\u043f\u0443\u0441\u0442\u0438\u0442\u0435 \u0438\u0433\u0440\u0443.");
++}
++
++void RouteViewer::tickReconnect()
++{
++    if(ngFreshStartRequired)return;
++    if(vehicles_handler && vehicles_handler->reconnectTimeRewound())
++    {
++        requireFreshStart("simulation time reset");
++        return;
++    }
++    if(ngRecovering && tcp_client->isConnected() &&
++        std::chrono::steady_clock::now() - ngHandshakeStarted > std::chrono::seconds(30))
++    {
++        requireFreshStart("timed out waiting for a complete fresh snapshot");
++        return;
++    }
++    if(ngControlHandler && ngControlHandler->manualControlEnabled() &&
++       !ngRecovering && ngSubscriptionsSent && tcp_client->isConnected() &&
++       GUIparams->status.startsWith(QString::fromUtf8("\u0421\u0432\u044f\u0437\u044c \u0432\u043e\u0441\u0441\u0442\u0430\u043d\u043e\u0432\u043b\u0435\u043d\u0430")))
++        GUIparams->status.clear();
++}
++
++//------------------------------------------------------------------------------
++//
++//------------------------------------------------------------------------------
++void RouteViewer::slotGetRouteInfoData(QByteArray &data)
++{
++    if (ngFreshStartRequired || ngRouteVerified) return;
++    if (is_route)
++    {
++        if(data != ngRouteIdentity){requireFreshStart("route changed");return;}
++    }
++    else
++    {
++        simulator_route_info_t route_info;
++        route_info.deserialize(data);
++        settings.route_dir_name = route_info.route_dir_name.toStdString();
++        LOG_INFO("Get route directory name: %s", settings.route_dir_name.c_str());
++        if (!loadRoute()) { requireFreshStart("cannot load route"); return; }
++        is_route=true;
++        ngRouteIdentity=data;
++        GUIparams->latitude=route_info.latitude;
++        GUIparams->longitude=route_info.longitude;
++    }
++    ngRouteVerified=true;
++    ngHandshakeStarted=std::chrono::steady_clock::now();
+     if(ngTurnouts&&ngTurnouts->hasBindings())tcp_client->sendRequest(STYPE_REQUEST_TOPOLOGY_DATA);
+-
++    else ngTopologyVerified=true;
+     LOG_INFO("Send request for stations data");
+     tcp_client->sendRequest(STYPE_REQUEST_STATIONS_DATA);
+-}
+-
+-//------------------------------------------------------------------------------
+-//
+-//------------------------------------------------------------------------------
+-void RouteViewer::slotGetRouteInfoData(QByteArray &data)
+-{
+-    if (is_route)
+-    {
+-        LOG_WARN("Get route info again");
+-        return;
+-    }
+-    is_route = true;
+-
+-    GUIparams->status = QString("Загрузка маршрута...");
+-
+-    simulator_route_info_t route_info;
+-    route_info.deserialize(data);
+-    settings.route_dir_name = route_info.route_dir_name.toStdString();
+-    LOG_INFO("Get route directory name: %s", settings.route_dir_name.c_str());
+-
+-    loadRoute();
+-    if(ngTurnouts&&ngTurnouts->hasBindings())tcp_client->sendRequest(STYPE_REQUEST_TOPOLOGY_DATA);
+-
+-    GUIparams->latitude = route_info.latitude;
+-    GUIparams->longitude = route_info.longitude;
+-
+     LOG_INFO("Send request for signals data");
+     tcp_client->sendRequest(STYPE_REQUEST_SIGNALS_DATA);
+ }
+@@ -1910,24 +1984,26 @@
+ //------------------------------------------------------------------------------
+ void RouteViewer::slotGetSignalsData(QByteArray &sig_data)
+ {
++    if(ngFreshStartRequired || !ngRouteVerified || ngSignalsVerified)return;
+     LOG_INFO("Got signals data from server");
+     if (is_signals)
+     {
+-        LOG_WARN("Get signals data again");
+-        return;
+-    }
+-    is_signals = true;
+-
+-    GUIparams->status = QString("Загрузка светофоров...");
+-
+-    is_signals = traffic_lights_handler->load(sig_data, settings.route_dir_full_path,
+-                                              world_culling, options);
+-
+-    connect(tcp_client.get(), &TcpClient::updateSignal,
+-            traffic_lights_handler.get(), &TrafficLightsHandler::slotUpdateSignal);
+-
++        if(!traffic_lights_handler->refreshSnapshot(sig_data))
++        { requireFreshStart("signal layout changed"); return; }
++    }
++    else
++    {
++        is_signals = traffic_lights_handler->load(sig_data, settings.route_dir_full_path, world_culling, options);
++        if(!is_signals){ requireFreshStart("signal load failed");return; }
++        connect(tcp_client.get(), &TcpClient::updateSignal, this, [this](QByteArray data){
++            if(ngSignalsVerified && !ngFreshStartRequired) traffic_lights_handler->slotUpdateSignal(data);
++        });
++    }
++    ngSignalsVerified=true;
++    ngHandshakeStarted=std::chrono::steady_clock::now();
+     LOG_INFO("Send request for vehicles info");
+     tcp_client->sendRequest(STYPE_REQUEST_VEHICLES_INFO);
++    beginSubscriptionsIfReady();
+ }
+ 
+ //------------------------------------------------------------------------------
+@@ -1938,12 +2014,18 @@
+     LOG_INFO("Got stations data from server (%lld bytes)",
+              static_cast<long long>(stations_data.size()));
+ 
++    if(ngFreshStartRequired || !ngRouteVerified || ngStationsVerified)return;
+     if (is_stations)
+     {
+-        LOG_WARN("Get stations data again");
++        if(stations_data != ngStationsIdentity){requireFreshStart("stations changed"); return;}
++        ngStationsVerified = true;
++        beginSubscriptionsIfReady();
+         return;
+     }
+     is_stations = true;
++    ngStationsIdentity = stations_data;
++    ngStationsVerified = true;
++    beginSubscriptionsIfReady();
+ 
+     if (!stations_handler->load(stations_data, options))
+     {
+@@ -1981,9 +2063,12 @@
+ //------------------------------------------------------------------------------
+ void RouteViewer::slotGetVehicleInfoData(QByteArray &data)
+ {
++    if(ngFreshStartRequired || !ngRouteVerified || ngVehiclesVerified)return;
+     if (is_vehicles)
+     {
+-        LOG_WARN("Get vehicles info again");
++        if(data != ngVehiclesIdentity){requireFreshStart("rolling-stock list changed");return;}
++        ngVehiclesVerified=true;
++        beginSubscriptionsIfReady();
+         return;
+     }
+ 
+@@ -2024,8 +2109,20 @@
+             this, &RouteViewer::slotUpdated);
+ 
+     root->addChild(vehicles_handler->getExterior());
+-
++    ngVehiclesIdentity=data;
++    ngVehiclesVerified=true;
++    beginSubscriptionsIfReady();
++}
++
++void RouteViewer::beginSubscriptionsIfReady()
++{
++    if(ngFreshStartRequired || ngSubscriptionsSent || !ngRouteVerified || !ngStationsVerified ||
++       !ngSignalsVerified || !ngVehiclesVerified || !ngTopologyVerified || !tcp_client->isConnected())return;
++    ngSubscriptionsSent=true;
++    ngHandshakeStarted=std::chrono::steady_clock::now();
++    vehicles_handler->acceptFreshUpdates();
+     LOG_INFO("Send request for continuous vehicles update");
++    if(ngRecovering)LOG_INFO("NG reconnect: route, stations, signals and rolling-stock identity verified; resubscribing");
+     tcp_client->sendRequest(STYPE_REQUEST_TRAINS_UPDATE);
+     tcp_client->sendRequest(STYPE_REQUEST_VEHICLES_POS_UPDATE, static_cast<double>(settings.vehicles_pos_update_interval) * 0.001);
+     tcp_client->sendRequest(STYPE_REQUEST_VEHICLES_STATE_UPDATE, static_cast<double>(settings.vehicles_state_update_interval) * 0.001);
+@@ -2040,7 +2137,7 @@
+ //------------------------------------------------------------------------------
+ void RouteViewer::slotGetTrainsData(QByteArray &data)
+ {
+-    if (!is_vehicles || !train_labels_handler || !viewer || !root)
++    if (!ngSubscriptionsSent || !is_vehicles || !train_labels_handler || !viewer || !root)
+         return;
+ 
+     // Данные о поездах уже десериализованы в vehicles_handler
+@@ -2097,6 +2194,16 @@
+ //------------------------------------------------------------------------------
+ void RouteViewer::slotUpdated()
+ {
++    if(ngFreshStartRequired || !ngSubscriptionsSent || !tcp_client->isConnected())return;
++    tcp_client->setCommandsEnabled(true);
++    if(ngRecovering)
++    {
++        ngRecovering=false;
++        LOG_INFO("NG reconnect: fresh train/state/position data received; press Enter to take control");
++        GUIparams->status=QString::fromUtf8("\u0421\u0432\u044f\u0437\u044c \u0432\u043e\u0441\u0441\u0442\u0430\u043d\u043e\u0432\u043b\u0435\u043d\u0430. Enter - \u0432\u0437\u044f\u0442\u044c \u0443\u043f\u0440\u0430\u0432\u043b\u0435\u043d\u0438\u0435.");
++        return;
++    }
++    GUIparams->status.clear();
+     // Камера в кабину ПЕ через фиктивное нажатие F1
+     vsg::KeyPressEvent keyPress(window, viewer->getFrameStamp()->time, vsg::KEY_F1, vsg::KEY_F1, vsg::MODKEY_OFF);
+     upd_viewer_handler->apply(keyPress);
+--- a/viewer/src/TrafficLightsHandler.cpp
++++ b/viewer/src/TrafficLightsHandler.cpp
+@@ -4,9 +4,13 @@
+ #include "filesystem.h"
+ #include "Logger.h"
+ #include "TrafficLight.h"
++#include "AnimatedPagedLOD.h"
+ #include "WorldCulling.h"
+ 
+ #include <QDataStream>
++#include <QSet>
++#include <vector>
++#include <utility>
+ 
+ #include <vsg/io/Options.h>
+ 
+@@ -37,7 +41,7 @@
+ bool TrafficLightsHandler::load(QByteArray& data, const std::string& route_dir_full_path,
+                                 vsg::ref_ptr<WorldCulling> world_culling, vsg::ref_ptr<vsg::Options> options)
+ {
+-    deserialize(data);
++    deserialize(data);
+     beam_grid.clear();
+ 
+     FileSystem& fs = FileSystem::getInstance();
+@@ -74,10 +78,10 @@
+     LOG_INFO("Start adding signal models");
+ 
+     auto load_and_add_signal = [&](TrafficLight* traffic_light) -> void {
+-        const bool loaded=traffic_light->loadSignal(models_dir_path, animations_dir, options);
+-        if(loaded&&!traffic_light->beamLenses().empty()){
+-            const auto& p=traffic_light->position;
+-            beam_grid[{int(std::floor(p.x/128.)),int(std::floor(p.y/128.))}].push_back(traffic_light);
++        const bool loaded=traffic_light->loadSignal(models_dir_path, animations_dir, options);
++        if(loaded&&!traffic_light->beamLenses().empty()){
++            const auto& p=traffic_light->position;
++            beam_grid[{int(std::floor(p.x/128.)),int(std::floor(p.y/128.))}].push_back(traffic_light);
+         }
+         auto matrix_transform = traffic_light->transform;
+         vsg::dvec3 position = {
+@@ -106,6 +110,44 @@
+ //------------------------------------------------------------------------------
+ //
+ //------------------------------------------------------------------------------
++bool TrafficLightsHandler::refreshSnapshot(QByteArray& data)
++{
++    QDataStream stream(&data, QIODevice::ReadOnly);
++    QSet<TrafficLight*> seen;
++    std::vector<std::pair<TrafficLight*, QByteArray>> updates;
++    for (int section = 0; section < 5; ++section)
++    {
++        quint32 count = 0;
++        stream >> count;
++        if (stream.status() != QDataStream::Ok || count > 100000u) return false;
++        for (quint32 i = 0; i < count; ++i)
++        {
++            QByteArray item;
++            stream >> item;
++            if (stream.status() != QDataStream::Ok || item.isEmpty()) return false;
++            TrafficLight probe;
++            probe.deserialize(item);
++            const auto& connector = probe.getConnectorName();
++            if (connector.isEmpty()) continue;
++            auto* old = findSignal(connector, probe.getSignalDirection());
++            if (!old || seen.contains(old) ||
++                old->getLetter() != probe.getLetter() ||
++                old->getModelName() != probe.getModelName() ||
++                vsg::length2(old->position - probe.position) > 1.e-10 ||
++                vsg::length2(old->orth - probe.orth) > 1.e-10 ||
++                vsg::length2(old->up - probe.up) > 1.e-10 ||
++                vsg::length2(old->right - probe.right) > 1.e-10)
++                return false;
++            seen.insert(old);
++            updates.emplace_back(old, std::move(item));
++        }
++    }
++    if (!stream.atEnd() || seen.size() != traffic_lights_fwd.size() + traffic_lights_bwd.size())
++        return false;
++    for (auto& update : updates) update.first->deserialize(update.second);
++    return true;
++}
++
+ void TrafficLightsHandler::deserialize(QByteArray& data)
+ {
+     // Очищаем список сигналов
+@@ -215,32 +257,32 @@
+         traffic_light->deserialize(data);
+     }
+ }
+-
+-ngsignal::Beams TrafficLightsHandler::visibleBeams(vsg::dvec3 eye,vsg::dvec3 forward,double range,size_t max) const
+-{
+-    ngsignal::Beams out;
+-    auto scan=[&](const auto& lights){
+-        for(const auto* tl:lights){
+-            if(!tl||!tl->beamGeometryReady()||tl->beamLenses().empty())continue;
+-            const auto delta=tl->position-eye;
+-            if(vsg::length2(delta)>(range+20.)*(range+20.))continue;
+-            const auto& m=tl->transform->matrix;
+-            const auto& state=tl->getLensState();
+-            for(const auto& lens:tl->beamLenses()){
+-                if(lens.id<0||size_t(lens.id)>=state.size()||!state[size_t(lens.id)])continue;
+-                const auto p=m*lens.local,dir=m*(lens.local+lens.axis)-p;
+-                const auto d=p-eye;const double d2=vsg::length2(d);
+-                if(d2<.09||d2>range*range||vsg::dot(forward,d)<-25.)continue;
+-                if(vsg::dot(dir,-d)<-.20*std::sqrt(d2))continue; // no glowing back
+-                if(lens.hoodDepth>0.f)ngsignal::insert(out,{p,dir,lens.color,lens.radius,d2,lens.hoodDepth},max);
+-            }
+-        }
+-    };
+-    const double r=range+20.;
+-    const int minX=int(std::floor((eye.x-r)/128.)),maxX=int(std::floor((eye.x+r)/128.));
+-    const int minY=int(std::floor((eye.y-r)/128.)),maxY=int(std::floor((eye.y+r)/128.));
+-    for(int y=minY;y<=maxY;++y)for(int x=minX;x<=maxX;++x){
+-        auto it=beam_grid.find({x,y});if(it!=beam_grid.end())scan(it->second);
+-    }
+-    return out;
+-}
++
++ngsignal::Beams TrafficLightsHandler::visibleBeams(vsg::dvec3 eye,vsg::dvec3 forward,double range,size_t max) const
++{
++    ngsignal::Beams out;
++    auto scan=[&](const auto& lights){
++        for(const auto* tl:lights){
++            if(!tl||!tl->beamGeometryReady()||tl->beamLenses().empty())continue;
++            const auto delta=tl->position-eye;
++            if(vsg::length2(delta)>(range+20.)*(range+20.))continue;
++            const auto& m=tl->transform->matrix;
++            const auto& state=tl->getLensState();
++            for(const auto& lens:tl->beamLenses()){
++                if(lens.id<0||size_t(lens.id)>=state.size()||!state[size_t(lens.id)])continue;
++                const auto p=m*lens.local,dir=m*(lens.local+lens.axis)-p;
++                const auto d=p-eye;const double d2=vsg::length2(d);
++                if(d2<.09||d2>range*range||vsg::dot(forward,d)<-25.)continue;
++                if(vsg::dot(dir,-d)<-.20*std::sqrt(d2))continue; // no glowing back
++                if(lens.hoodDepth>0.f)ngsignal::insert(out,{p,dir,lens.color,lens.radius,d2,lens.hoodDepth},max);
++            }
++        }
++    };
++    const double r=range+20.;
++    const int minX=int(std::floor((eye.x-r)/128.)),maxX=int(std::floor((eye.x+r)/128.));
++    const int minY=int(std::floor((eye.y-r)/128.)),maxY=int(std::floor((eye.y+r)/128.));
++    for(int y=minY;y<=maxY;++y)for(int x=minX;x<=maxX;++x){
++        auto it=beam_grid.find({x,y});if(it!=beam_grid.end())scan(it->second);
++    }
++    return out;
++}
+--- a/viewer/src/UpdateControlToServerHandler.cpp
++++ b/viewer/src/UpdateControlToServerHandler.cpp
+@@ -23,7 +23,7 @@
+ //------------------------------------------------------------------------------
+ void UpdateControlToServerHandler::apply(vsg::KeyPressEvent& keyPress)
+ {
+-    if (ngIsWiperChord(keyPress)) return;
++    if (!_manual_enabled || _awaiting_ack || keyPress.repeatCount>1 || ngIsWiperChord(keyPress)) return;
+ //    LOG_INFO("press %u", keyPress.keyBase);
+     // Массив нажатых клавиш для сервера
+     if (KeySymbolsRRS.count(keyPress.keyBase))
+@@ -41,7 +41,7 @@
+ //------------------------------------------------------------------------------
+ void UpdateControlToServerHandler::apply(vsg::KeyReleaseEvent& keyRelease)
+ {
+-    if (ngIsWiperChord(keyRelease)) return;
++    if (!_manual_enabled || _awaiting_ack || ngIsWiperChord(keyRelease)) return;
+ //    LOG_INFO("release %u", keyRelease.keyBase);
+     if (_pressed_keys.erase(keyRelease.keyBase))
+     {
+@@ -54,7 +54,7 @@
+ //------------------------------------------------------------------------------
+ void UpdateControlToServerHandler::changeCurrentVehicle(int current_idx, int controlled_idx, int cabine_idx)
+ {
+-    if ((current_idx < 0) || (controlled_idx < 0))
++    if (!_manual_enabled || (current_idx < 0) || (controlled_idx < 0))
+     {
+         return;
+     }
+@@ -62,6 +62,7 @@
+     _current_idx = current_idx;
+     _controlled_idx = controlled_idx;
+     _controlled_cabine_idx = cabine_idx;
++    if (_awaiting_ack) { _pressed_keys.clear(); sendEmptyControlToServer(); return; }
+     sendControlToServer();
+ }
+ 
+@@ -104,6 +105,7 @@
+ //------------------------------------------------------------------------------
+ void UpdateControlToServerHandler::sendControlToServer(std::uint16_t initiatedBy)
+ {
++    if (!_manual_enabled || _awaiting_ack) return;
+     // Если массив нажатых клавиш пустой
+     // отправляем пустое управление
+     if (_pressed_keys.empty())
+@@ -161,6 +163,7 @@
+ //------------------------------------------------------------------------------
+ void UpdateControlToServerHandler::sendEmptyControlToServer()
+ {
++    if (!_manual_enabled) return;
+     // Отправляем пустой пустой массив управляющих клавиш
+     controlled_t controlled;
+     controlled.current_vehicle = _current_idx;
+--- a/viewer/src/UpdateViewerHandler.cpp
++++ b/viewer/src/UpdateViewerHandler.cpp
+@@ -297,10 +297,13 @@
+             case vsg::KEY_KP_Enter:
+             case vsg::KEY_Return:
+             {
+-                if (_vehicles_handler->selectControlVehicle())
++                if (keyPress.repeatCount <= 1 && _vehicles_handler->selectControlVehicle())
++                {
++                    _upd_server_control->resumeManualControl();
+                     _upd_server_control->changeCurrentVehicle(_vehicles_handler->getCurrentVehicleIndex(),
+                                                               _vehicles_handler->getControlledVehicleIndex(),
+                                                               _vehicles_handler->getCurrentVehicle()->controlled_cabine_idx);
++                }
+                 return;
+             }
+ 
+--- a/viewer/src/VehiclesHandler.cpp
++++ b/viewer/src/VehiclesHandler.cpp
+@@ -1,796 +1,838 @@
+-#include "VehiclesHandler.h"
+-#include "EvidenceControlIntent.h"
+-
+-#include "Logger.h"
+-#include "settings.h"
+-#include "simulator-info-struct.h"
+-#include "simulator-update-struct.h"
+-#include "sound-manager.h"
+-#include "VehicleExterior.h"
+-
+-#include <vsg/app/Viewer.h>
+-#include <vsg/core/ref_ptr.h>
+-#include <vsg/io/Options.h>
+-#include <vsg/maths/transform.h>
+-#include <vsg/maths/vec3.h>
+-#include <vsg/nodes/Group.h>
+-#include <vsg/nodes/CullNode.h>
+-#include <vsg/nodes/MatrixTransform.h>
+-
+-#include <QObject>
+-#include <QString>
+-
+-#include <array>
+-#include <cstddef>
+-#include <string>
+-#include <utility>
+-#include <vector>
+-
+-//------------------------------------------------------------------------------
+-//
+-//------------------------------------------------------------------------------
+-VehiclesHandler::VehiclesHandler(const settings_t& settings, SoundManager* sound_manager, QObject* parent)
+-    : QObject(parent)
+-    , sound_manager(sound_manager)
+-{
+-    settings_delay = (settings.vehicle_controled_update_interval + settings.client_delay) * 0.001;
+-}
+-
+-//------------------------------------------------------------------------------
+-//
+-//------------------------------------------------------------------------------
+-vsg::ref_ptr<vsg::Group> VehiclesHandler::getExterior() const noexcept
+-{
+-    return vehicles_node;
+-}
+-
+-//------------------------------------------------------------------------------
+-//
+-//------------------------------------------------------------------------------
+-VehicleExterior* VehiclesHandler::getCurrentVehicle()
+-{
+-#ifndef NDEBUG
+-    if (isUpdated())
+-    {
+-        if (cur_vehicle >= 0 && static_cast<std::size_t>(cur_vehicle) < vehicles.size())
+-        {
+-            return &(vehicles[cur_vehicle]);
+-        }
+-        else
+-        {
+-            LOG_WARN("cur_vehicle(%d) is not in range of vehicles.size(%d)", cur_vehicle, vehicles.size());
+-            return nullptr;
+-        }
+-    }
+-    else
+-    {
+-        return nullptr;
+-    }
+-#else
+-    return isUpdated() ? &(vehicles[cur_vehicle]) : nullptr;
+-#endif
+-}
+-
+-//------------------------------------------------------------------------------
+-//
+-//------------------------------------------------------------------------------
+-int VehiclesHandler::getCurrentVehicleIndex() const noexcept
+-{
+-    return cur_vehicle;
+-}
+-
+-//------------------------------------------------------------------------------
+-//
+-//------------------------------------------------------------------------------
+-int VehiclesHandler::getControlledVehicleIndex() const noexcept
+-{
+-    return controlled_vehicle;
+-}
+-
+-//------------------------------------------------------------------------------
+-//
+-//------------------------------------------------------------------------------
+-void VehiclesHandler::noteEvidenceControlInput(int controlled) noexcept
+-{
+-    if(controlled>=0&&static_cast<size_t>(controlled)<vehicles.size()&&evidenceRequestedVehicle!=controlled){
+-        evidenceRequestedVehicle=controlled;
+-        evidenceControlTimestamp={};
+-    }
+-}
+-
+-int VehiclesHandler::evidenceControl() const noexcept
+-{
+-    // Require explicit cab-control selection or real driving input AND timely feedback matching it.
+-    // Stock feedback mirrors per-client assignment but cannot prove exclusivity.
+-    if(evidenceControlTimestamp.time_since_epoch().count()==0||
+-       std::chrono::steady_clock::now()-evidenceControlTimestamp>std::chrono::milliseconds(1500))
+-        return -1;
+-    const int idx=vehicle_controlled.controlled_vehicle;
+-    return idx>=0&&idx==evidenceRequestedVehicle&&static_cast<size_t>(idx)<state_front.vehicles.size()&&
+-           static_cast<size_t>(idx)<vehicles.size()?idx:-1;
+-}
+-
+-int VehiclesHandler::evidenceEpkState(int controlled,int& cab) const noexcept
+-{
+-    cab=-1;
+-    if(controlled<0||static_cast<size_t>(controlled)>=vehicles.size()||
+-       static_cast<size_t>(controlled)>=vehicles_info.vehicles.size()||
+-       vehicle_controlled.controlled_vehicle!=controlled)return -1;
+-    const auto& model=vehicles_info.vehicles[controlled].vehicle_config_dir;
+-    if(model!=QStringLiteral("vl60k")&&model!=QStringLiteral("vl60pk"))return -1;
+-    const auto index=vehicles[controlled].controlled_cabine_idx;
+-    if(index>1)return -1;
+-    cab=static_cast<int>(index);
+-    return evidenceVl60Epk(QStringView(vehicle_controlled.controlledDebugMsg),cab);
+-}
+-EvidenceDrivingMode VehiclesHandler::evidenceDrivingMode(int controlled) const noexcept
+-{
+-    if(controlled<0||static_cast<size_t>(controlled)>=vehicles.size()||
+-       static_cast<size_t>(controlled)>=vehicles_info.vehicles.size()||
+-       vehicle_controlled.controlled_vehicle!=controlled)return EvidenceDrivingMode::Unknown;
+-    const auto& model=vehicles_info.vehicles[controlled].vehicle_config_dir;
+-    if(model!=QStringLiteral("vl60k")&&model!=QStringLiteral("vl60pk"))return EvidenceDrivingMode::Unknown;
+-    const auto cab=vehicles[controlled].controlled_cabine_idx;
+-    return cab<=1?evidenceVl60DrivingMode(QStringView(vehicle_controlled.controlledDebugMsg),static_cast<int>(cab)):
+-                  EvidenceDrivingMode::Unknown;
+-}
+-QString VehiclesHandler::evidenceTrainName(int controlled) const
+-{
+-    if(controlled<0||static_cast<size_t>(controlled)>=state_front.vehicles.size())return {};
+-    const int train=state_front.vehicles[controlled].train_id;
+-    return train>=0&&static_cast<size_t>(train)<update_trains.trains.size()?update_trains.trains[train].train_name:QString();
+-}
+-
+-QString VehiclesHandler::evidenceModel(int controlled) const
+-{
+-    if(controlled<0||static_cast<size_t>(controlled)>=vehicles_info.vehicles.size())return {};
+-    return vehicles_info.vehicles[controlled].vehicle_config_dir;
+-}
+-
+-autopilot_timetable_t VehiclesHandler::evidenceTimetable(int controlled) const
+-{
+-    autopilot_timetable_t table;
+-    if(controlled<0||static_cast<size_t>(controlled)>=state_front.vehicles.size())return table;
+-    const auto& data=state_front.vehicles[controlled].timetableData;
+-    if(data.isEmpty()||data.size()>1024*1024)return table;
+-    QDataStream reader(data);
+-    quint32 size=0;
+-    reader>>table.train_name>>table.train_idx>>table.start_station_idx>>table.curr_station_idx>>table.target_station_dist>>size;
+-    if(reader.status()!=QDataStream::Ok||size>4096)return {};
+-    table.stations.reserve(std::min<size_t>(size,256));
+-    for(quint32 i=0;i<size&&i<256;++i){
+-        QByteArray station;reader>>station;
+-        if(reader.status()!=QDataStream::Ok||station.size()>8192)return {};
+-        autopilot_station_t row;row.deserialize(station);table.stations.push_back(std::move(row));
+-    }
+-    return table;
+-}
+-
+-int VehiclesHandler::getCurrentTrainIndex() const noexcept
+-{
+-    if (cur_vehicle < 0 || static_cast<std::size_t>(cur_vehicle) >= vehicles.size())
+-        return -1;
+-    return vehicles[cur_vehicle].train_id;
+-}
+-
+-//------------------------------------------------------------------------------
+-//
+-//------------------------------------------------------------------------------
+-bool VehiclesHandler::isUpdated() const noexcept
+-{
+-    return pos_count >= 3;
+-}
+-
+-//------------------------------------------------------------------------------
+-//
+-//------------------------------------------------------------------------------
+-int VehiclesHandler::getSpeedFactor() const noexcept
+-{
+-    if (pos_count.load(std::memory_order_relaxed) >= 1)
+-    {
+-        // Читаем из последнего записанного пакета, а не из буфера интерполяции
+-        size_t write_idx = pos_write.load(std::memory_order_acquire);
+-
+-        if (write_idx == 0)
+-        {
+-            return 1;
+-        }
+-
+-        return pos_buf[(write_idx - 1) % POS_BUF_SIZE].speed_factor;
+-    }
+-
+-    return 1;
+-}
+-
+-//------------------------------------------------------------------------------
+-//
+-//------------------------------------------------------------------------------
+-simulator_time_t *VehiclesHandler::getDateTime()
+-{
+-    return (pos_count.load(std::memory_order_relaxed) >= 1)
+-        ? &pos_buf[pos_read % POS_BUF_SIZE].sim_time : nullptr;
+-}
+-
+-//------------------------------------------------------------------------------
+-//
+-//------------------------------------------------------------------------------
+-QString VehiclesHandler::getDebugMessage() const noexcept
+-{
+-    return debug_message;
+-}
+-
+-//------------------------------------------------------------------------------
+-//
+-//------------------------------------------------------------------------------
+-void VehiclesHandler::step(double t, double dt)
+-{
+-    ref_time.store(t, std::memory_order_relaxed);
+-    if (isUpdated())
+-    {
+-        if (!is_updated)
+-        {
+-            is_updated = true;
+-            emit updated();
+-        }
+-    }
+-    else
+-    {
+-        is_updated = false;
+-        return;
+-    }
+-
+-    const double client_time = ref_time + time_difference.load(std::memory_order_relaxed);
+-
+-    // Advance read head so pos_read is the first frame >= client_time
+-    advanceInterpolation(client_time);
+-
+-    // Swap state double buffer
+-    const bool update_state = is_new_state;
+-    if (update_state)
+-    {
+-        std::swap(state_front, state_back);
+-        is_new_state = false;
+-    }
+-
+-    // Interframe interpolation — clamp to [0,1] to prevent extrapolation overshoot
+-    const auto& frame_cur  = pos_buf[pos_read      % POS_BUF_SIZE];
+-    const auto& frame_prev = pos_buf[pos_read_prev  % POS_BUF_SIZE];
+-    const double upd_dt = frame_cur.sim_time.simulation_seconds - frame_prev.sim_time.simulation_seconds;
+-    const double r_raw = (upd_dt > 0.0) ? (client_time - frame_prev.sim_time.simulation_seconds) / upd_dt : 0.0;
+-    const double r = std::clamp(r_raw, 0.0, 1.0);
++#include <cmath>
++#include "VehiclesHandler.h"
++#include "EvidenceControlIntent.h"
++
++#include "Logger.h"
++#include "settings.h"
++#include "simulator-info-struct.h"
++#include "simulator-update-struct.h"
++#include "sound-manager.h"
++#include "VehicleExterior.h"
++
++#include <vsg/app/Viewer.h>
++#include <vsg/core/ref_ptr.h>
++#include <vsg/io/Options.h>
++#include <vsg/maths/transform.h>
++#include <vsg/maths/vec3.h>
++#include <vsg/nodes/Group.h>
++#include <vsg/nodes/CullNode.h>
++#include <vsg/nodes/MatrixTransform.h>
++
++#include <QObject>
++#include <QString>
++
++#include <array>
++#include <cstddef>
++#include <string>
++#include <utility>
++#include <vector>
++
++//------------------------------------------------------------------------------
++//
++//------------------------------------------------------------------------------
++VehiclesHandler::VehiclesHandler(const settings_t& settings, SoundManager* sound_manager, QObject* parent)
++    : QObject(parent)
++    , sound_manager(sound_manager)
++{
++    settings_delay = (settings.vehicle_controled_update_interval + settings.client_delay) * 0.001;
++}
++
++//------------------------------------------------------------------------------
++//
++//------------------------------------------------------------------------------
++vsg::ref_ptr<vsg::Group> VehiclesHandler::getExterior() const noexcept
++{
++    return vehicles_node;
++}
++
++//------------------------------------------------------------------------------
++//
++//------------------------------------------------------------------------------
++VehicleExterior* VehiclesHandler::getCurrentVehicle()
++{
++#ifndef NDEBUG
++    if (isUpdated())
++    {
++        if (cur_vehicle >= 0 && static_cast<std::size_t>(cur_vehicle) < vehicles.size())
++        {
++            return &(vehicles[cur_vehicle]);
++        }
++        else
++        {
++            LOG_WARN("cur_vehicle(%d) is not in range of vehicles.size(%d)", cur_vehicle, vehicles.size());
++            return nullptr;
++        }
++    }
++    else
++    {
++        return nullptr;
++    }
++#else
++    return isUpdated() ? &(vehicles[cur_vehicle]) : nullptr;
++#endif
++}
++
++//------------------------------------------------------------------------------
++//
++//------------------------------------------------------------------------------
++int VehiclesHandler::getCurrentVehicleIndex() const noexcept
++{
++    return cur_vehicle;
++}
++
++//------------------------------------------------------------------------------
++//
++//------------------------------------------------------------------------------
++int VehiclesHandler::getControlledVehicleIndex() const noexcept
++{
++    return controlled_vehicle;
++}
++
++//------------------------------------------------------------------------------
++//
++//------------------------------------------------------------------------------
++void VehiclesHandler::noteEvidenceControlInput(int controlled) noexcept
++{
++    if(controlled>=0&&static_cast<size_t>(controlled)<vehicles.size()&&evidenceRequestedVehicle!=controlled){
++        evidenceRequestedVehicle=controlled;
++        evidenceControlTimestamp={};
++    }
++}
++
++int VehiclesHandler::evidenceControl() const noexcept
++{
++    // Require explicit cab-control selection or real driving input AND timely feedback matching it.
++    // Stock feedback mirrors per-client assignment but cannot prove exclusivity.
++    if(evidenceControlTimestamp.time_since_epoch().count()==0||
++       std::chrono::steady_clock::now()-evidenceControlTimestamp>std::chrono::milliseconds(1500))
++        return -1;
++    const int idx=vehicle_controlled.controlled_vehicle;
++    return idx>=0&&idx==evidenceRequestedVehicle&&static_cast<size_t>(idx)<state_front.vehicles.size()&&
++           static_cast<size_t>(idx)<vehicles.size()?idx:-1;
++}
++
++int VehiclesHandler::evidenceEpkState(int controlled,int& cab) const noexcept
++{
++    cab=-1;
++    if(controlled<0||static_cast<size_t>(controlled)>=vehicles.size()||
++       static_cast<size_t>(controlled)>=vehicles_info.vehicles.size()||
++       vehicle_controlled.controlled_vehicle!=controlled)return -1;
++    const auto& model=vehicles_info.vehicles[controlled].vehicle_config_dir;
++    if(model!=QStringLiteral("vl60k")&&model!=QStringLiteral("vl60pk"))return -1;
++    const auto index=vehicles[controlled].controlled_cabine_idx;
++    if(index>1)return -1;
++    cab=static_cast<int>(index);
++    return evidenceVl60Epk(QStringView(vehicle_controlled.controlledDebugMsg),cab);
++}
++EvidenceDrivingMode VehiclesHandler::evidenceDrivingMode(int controlled) const noexcept
++{
++    if(controlled<0||static_cast<size_t>(controlled)>=vehicles.size()||
++       static_cast<size_t>(controlled)>=vehicles_info.vehicles.size()||
++       vehicle_controlled.controlled_vehicle!=controlled)return EvidenceDrivingMode::Unknown;
++    const auto& model=vehicles_info.vehicles[controlled].vehicle_config_dir;
++    if(model!=QStringLiteral("vl60k")&&model!=QStringLiteral("vl60pk"))return EvidenceDrivingMode::Unknown;
++    const auto cab=vehicles[controlled].controlled_cabine_idx;
++    return cab<=1?evidenceVl60DrivingMode(QStringView(vehicle_controlled.controlledDebugMsg),static_cast<int>(cab)):
++                  EvidenceDrivingMode::Unknown;
++}
++QString VehiclesHandler::evidenceTrainName(int controlled) const
++{
++    if(controlled<0||static_cast<size_t>(controlled)>=state_front.vehicles.size())return {};
++    const int train=state_front.vehicles[controlled].train_id;
++    return train>=0&&static_cast<size_t>(train)<update_trains.trains.size()?update_trains.trains[train].train_name:QString();
++}
++
++QString VehiclesHandler::evidenceModel(int controlled) const
++{
++    if(controlled<0||static_cast<size_t>(controlled)>=vehicles_info.vehicles.size())return {};
++    return vehicles_info.vehicles[controlled].vehicle_config_dir;
++}
++
++autopilot_timetable_t VehiclesHandler::evidenceTimetable(int controlled) const
++{
++    autopilot_timetable_t table;
++    if(controlled<0||static_cast<size_t>(controlled)>=state_front.vehicles.size())return table;
++    const auto& data=state_front.vehicles[controlled].timetableData;
++    if(data.isEmpty()||data.size()>1024*1024)return table;
++    QDataStream reader(data);
++    quint32 size=0;
++    reader>>table.train_name>>table.train_idx>>table.start_station_idx>>table.curr_station_idx>>table.target_station_dist>>size;
++    if(reader.status()!=QDataStream::Ok||size>4096)return {};
++    table.stations.reserve(std::min<size_t>(size,256));
++    for(quint32 i=0;i<size&&i<256;++i){
++        QByteArray station;reader>>station;
++        if(reader.status()!=QDataStream::Ok||station.size()>8192)return {};
++        autopilot_station_t row;row.deserialize(station);table.stations.push_back(std::move(row));
++    }
++    return table;
++}
++
++int VehiclesHandler::getCurrentTrainIndex() const noexcept
++{
++    if (cur_vehicle < 0 || static_cast<std::size_t>(cur_vehicle) >= vehicles.size())
++        return -1;
++    return vehicles[cur_vehicle].train_id;
++}
++
++//------------------------------------------------------------------------------
++//
++//------------------------------------------------------------------------------
++bool VehiclesHandler::isUpdated() const noexcept
++{
++    return pos_count >= 3 && fresh_state_received && fresh_trains_received && !reconnect_time_rewound;
++}
++
++//------------------------------------------------------------------------------
++//
++//------------------------------------------------------------------------------
++void VehiclesHandler::resetForReconnect() noexcept
++{
++    // Do not reset the monotonic packet sequence (used by session evidence).
++    pos_count.store(0, std::memory_order_release);
++    pos_read = pos_read_prev = pos_write.load(std::memory_order_acquire);
++    time_difference.store(0.0, std::memory_order_relaxed);
++    is_updated = false;
++    accept_updates = false;
++    fresh_state_received = false;
++    fresh_trains_received = false;
++    is_new_state = false;
++    state_front.vehicles.clear();
++    state_back.vehicles.clear();
++    reconnect_time_rewound = false;
++    controlled_vehicle = -1;
++    update_trains.trains.clear();
++    {
++        QMutexLocker locker(&profiles_mutex);
++        train_profiles.clear();
++    }
++    debug_message.clear();
++    vehicle_controlled = simulator_vehicle_controlled_update_t{};
++    resetEvidenceControl();
++}
++
++int VehiclesHandler::getSpeedFactor() const noexcept
++{
++    if (pos_count.load(std::memory_order_relaxed) >= 1)
++    {
++        // Читаем из последнего записанного пакета, а не из буфера интерполяции
++        size_t write_idx = pos_write.load(std::memory_order_acquire);
++
++        if (write_idx == 0)
++        {
++            return 1;
++        }
++
++        return pos_buf[(write_idx - 1) % POS_BUF_SIZE].speed_factor;
++    }
++
++    return 1;
++}
++
++//------------------------------------------------------------------------------
++//
++//------------------------------------------------------------------------------
++simulator_time_t *VehiclesHandler::getDateTime()
++{
++    return (pos_count.load(std::memory_order_relaxed) >= 1)
++        ? &pos_buf[pos_read % POS_BUF_SIZE].sim_time : nullptr;
++}
++
++//------------------------------------------------------------------------------
++//
++//------------------------------------------------------------------------------
++QString VehiclesHandler::getDebugMessage() const noexcept
++{
++    return debug_message;
++}
++
++//------------------------------------------------------------------------------
++//
++//------------------------------------------------------------------------------
++void VehiclesHandler::step(double t, double dt)
++{
++    ref_time.store(t, std::memory_order_relaxed);
++    if (isUpdated())
++    {
++        if (!is_updated)
++        {
++            is_updated = true;
++            emit updated();
++        }
++    }
++    else
++    {
++        is_updated = false;
++        return;
++    }
++
++    const double client_time = ref_time + time_difference.load(std::memory_order_relaxed);
++
++    // Advance read head so pos_read is the first frame >= client_time
++    advanceInterpolation(client_time);
++
++    // Swap state double buffer
++    const bool update_state = is_new_state;
++    if (update_state)
++    {
++        std::swap(state_front, state_back);
++        is_new_state = false;
++    }
++
++    // Interframe interpolation — clamp to [0,1] to prevent extrapolation overshoot
++    const auto& frame_cur  = pos_buf[pos_read      % POS_BUF_SIZE];
++    const auto& frame_prev = pos_buf[pos_read_prev  % POS_BUF_SIZE];
++    const double upd_dt = frame_cur.sim_time.simulation_seconds - frame_prev.sim_time.simulation_seconds;
++    const double r_raw = (upd_dt > 0.0) ? (client_time - frame_prev.sim_time.simulation_seconds) / upd_dt : 0.0;
++    const double r = std::clamp(r_raw, 0.0, 1.0);
+     const double k = (1.0 - r);
+-    if(ngSoundPoses.size()!=vehicles.size())ngSoundPoses.assign(vehicles.size(),NgSoundPose{});
+-
+-    for (std::size_t i = 0; i < vehicles.size(); ++i)
+-    {
+-        vehicles[i].position = vsg::dvec3(
+-            k * frame_prev.vehicles[i].position_x + r * frame_cur.vehicles[i].position_x,
+-            k * frame_prev.vehicles[i].position_y + r * frame_cur.vehicles[i].position_y,
+-            k * frame_prev.vehicles[i].position_z + r * frame_cur.vehicles[i].position_z
+-        );
+-
+-        vehicles[i].orth = vsg::normalize(vsg::dvec3(
+-            k * frame_prev.vehicles[i].orth_x + r * frame_cur.vehicles[i].orth_x,
+-            k * frame_prev.vehicles[i].orth_y + r * frame_cur.vehicles[i].orth_y,
+-            k * frame_prev.vehicles[i].orth_z + r * frame_cur.vehicles[i].orth_z
+-        ));
+-
+-        vehicles[i].up = vsg::normalize(vsg::dvec3(
+-            k * frame_prev.vehicles[i].up_x + r * frame_cur.vehicles[i].up_x,
+-            k * frame_prev.vehicles[i].up_y + r * frame_cur.vehicles[i].up_y,
+-            k * frame_prev.vehicles[i].up_z + r * frame_cur.vehicles[i].up_z
+-        ));
+-
+-        vehicles[i].right = vsg::cross(vehicles[i].orth, vehicles[i].up);
+-
+-        const vsg::dmat4 rotate_matrix{vehicles[i].right.x,vehicles[i].right.y,vehicles[i].right.z,0.0,
+-                                       vehicles[i].orth.x, vehicles[i].orth.y, vehicles[i].orth.z, 0.0,
+-                                       vehicles[i].up.x,   vehicles[i].up.y,   vehicles[i].up.z,   0.0,
+-                                       0.0,                0.0,                0.0,                1.0};
+-
+-        // Apply vehicle body matrix transform
+-        vehicles[i].transform->matrix = vsg::translate(vehicles[i].position) * rotate_matrix;
+-        vehicles[i].cullnode->bound.center = vehicles[i].position;
+-
+-        if (upd_dt > 0.0)
+-        {
+-            vehicles[i].velocity = vsg::dvec3(
+-                (frame_cur.vehicles[i].position_x - frame_prev.vehicles[i].position_x) / upd_dt,
+-                (frame_cur.vehicles[i].position_y - frame_prev.vehicles[i].position_y) / upd_dt,
+-                (frame_cur.vehicles[i].position_z - frame_prev.vehicles[i].position_z) / upd_dt
+-            );
+-        }
+-
+-        // Model animations update and step
+-        if (update_state)
+-        {
+-            vehicles[i].train_id = state_front.vehicles[i].train_id;
+-            vehicles[i].orientation = state_front.vehicles[i].orientation;
+-            vehicles[i].prev_vehicle = state_front.vehicles[i].prev_vehicle;
+-            vehicles[i].next_vehicle = state_front.vehicles[i].next_vehicle;
+-
+-        }
+-        // Full visual detail for current/controlled and nearby vehicles. Distant
+-        // models interpolate body pose every frame but their local wheel/lever/light
+-        // animations update at a bounded visual cadence; the simulator is untouched.
+-        const bool localDetail=int(i)==cur_vehicle||int(i)==controlled_vehicle;
+-        const double dist2=camera_pos?vsg::length2(vehicles[i].position-*camera_pos):0.;
+-        const unsigned visualBand=ngvisual::band(dist2,localDetail);
+-        double animationDt=0.;
+-        if(vehicles[i].ngAnimationCadence.advance(dt,visualBand,animationDt))
+-            vehicles[i].step(static_cast<float>(t),static_cast<float>(animationDt),
+-                            &state_front.vehicles[i].analogSignal,localDetail);
+-        // Sound positions are in world coordinates. Moving the listener does
+-        // not move a stationary emitter; avoid redundant OpenAL calls. Never
+-        // discard actual server analog/sound signals, even for distant trains.
+-        auto& oldPose=ngSoundPoses[i];
+-        const auto& vehicle=vehicles[i];
+-        const bool soundPoseChanged=!oldPose.ready||
+-            vsg::length2(vehicle.position-oldPose.position)>1.e-6||
+-            vsg::length2(vehicle.orth-oldPose.orth)>1.e-8||
+-            vsg::length2(vehicle.up-oldPose.up)>1.e-8;
+-        if(soundPoseChanged)oldPose={vehicle.position,vehicle.orth,vehicle.up,true};
+-        if(!soundPoseChanged&&!update_state)continue;
+-        for(auto sound_id:vehicle.sounds_id)
+-        {
+-            if(soundPoseChanged){
+-                const vsg::vec3 pos=vsg::vec3(vehicle.position)+
+-                    vsg::vec3(vehicle.right)*sound_manager->getLocalPositionX(sound_id)+
+-                    vsg::vec3(vehicle.orth)*sound_manager->getLocalPositionY(sound_id)+
+-                    vsg::vec3(vehicle.up)*sound_manager->getLocalPositionZ(sound_id);
+-                sound_manager->setPosition(sound_id,pos.x,pos.y,pos.z);
++    if(ngSoundPoses.size()!=vehicles.size())ngSoundPoses.assign(vehicles.size(),NgSoundPose{});
++
++    for (std::size_t i = 0; i < vehicles.size(); ++i)
++    {
++        vehicles[i].position = vsg::dvec3(
++            k * frame_prev.vehicles[i].position_x + r * frame_cur.vehicles[i].position_x,
++            k * frame_prev.vehicles[i].position_y + r * frame_cur.vehicles[i].position_y,
++            k * frame_prev.vehicles[i].position_z + r * frame_cur.vehicles[i].position_z
++        );
++
++        vehicles[i].orth = vsg::normalize(vsg::dvec3(
++            k * frame_prev.vehicles[i].orth_x + r * frame_cur.vehicles[i].orth_x,
++            k * frame_prev.vehicles[i].orth_y + r * frame_cur.vehicles[i].orth_y,
++            k * frame_prev.vehicles[i].orth_z + r * frame_cur.vehicles[i].orth_z
++        ));
++
++        vehicles[i].up = vsg::normalize(vsg::dvec3(
++            k * frame_prev.vehicles[i].up_x + r * frame_cur.vehicles[i].up_x,
++            k * frame_prev.vehicles[i].up_y + r * frame_cur.vehicles[i].up_y,
++            k * frame_prev.vehicles[i].up_z + r * frame_cur.vehicles[i].up_z
++        ));
++
++        vehicles[i].right = vsg::cross(vehicles[i].orth, vehicles[i].up);
++
++        const vsg::dmat4 rotate_matrix{vehicles[i].right.x,vehicles[i].right.y,vehicles[i].right.z,0.0,
++                                       vehicles[i].orth.x, vehicles[i].orth.y, vehicles[i].orth.z, 0.0,
++                                       vehicles[i].up.x,   vehicles[i].up.y,   vehicles[i].up.z,   0.0,
++                                       0.0,                0.0,                0.0,                1.0};
++
++        // Apply vehicle body matrix transform
++        vehicles[i].transform->matrix = vsg::translate(vehicles[i].position) * rotate_matrix;
++        vehicles[i].cullnode->bound.center = vehicles[i].position;
++
++        if (upd_dt > 0.0)
++        {
++            vehicles[i].velocity = vsg::dvec3(
++                (frame_cur.vehicles[i].position_x - frame_prev.vehicles[i].position_x) / upd_dt,
++                (frame_cur.vehicles[i].position_y - frame_prev.vehicles[i].position_y) / upd_dt,
++                (frame_cur.vehicles[i].position_z - frame_prev.vehicles[i].position_z) / upd_dt
++            );
++        }
++
++        // Model animations update and step
++        if (update_state)
++        {
++            vehicles[i].train_id = state_front.vehicles[i].train_id;
++            vehicles[i].orientation = state_front.vehicles[i].orientation;
++            vehicles[i].prev_vehicle = state_front.vehicles[i].prev_vehicle;
++            vehicles[i].next_vehicle = state_front.vehicles[i].next_vehicle;
++
++        }
++        // Full visual detail for current/controlled and nearby vehicles. Distant
++        // models interpolate body pose every frame but their local wheel/lever/light
++        // animations update at a bounded visual cadence; the simulator is untouched.
++        const bool localDetail=int(i)==cur_vehicle||int(i)==controlled_vehicle;
++        const double dist2=camera_pos?vsg::length2(vehicles[i].position-*camera_pos):0.;
++        const unsigned visualBand=ngvisual::band(dist2,localDetail);
++        double animationDt=0.;
++        if(vehicles[i].ngAnimationCadence.advance(dt,visualBand,animationDt))
++            vehicles[i].step(static_cast<float>(t),static_cast<float>(animationDt),
++                            &state_front.vehicles[i].analogSignal,localDetail);
++        // Sound positions are in world coordinates. Moving the listener does
++        // not move a stationary emitter; avoid redundant OpenAL calls. Never
++        // discard actual server analog/sound signals, even for distant trains.
++        auto& oldPose=ngSoundPoses[i];
++        const auto& vehicle=vehicles[i];
++        const bool soundPoseChanged=!oldPose.ready||
++            vsg::length2(vehicle.position-oldPose.position)>1.e-6||
++            vsg::length2(vehicle.orth-oldPose.orth)>1.e-8||
++            vsg::length2(vehicle.up-oldPose.up)>1.e-8;
++        if(soundPoseChanged)oldPose={vehicle.position,vehicle.orth,vehicle.up,true};
++        if(!soundPoseChanged&&!update_state)continue;
++        for(auto sound_id:vehicle.sounds_id)
++        {
++            if(soundPoseChanged){
++                const vsg::vec3 pos=vsg::vec3(vehicle.position)+
++                    vsg::vec3(vehicle.right)*sound_manager->getLocalPositionX(sound_id)+
++                    vsg::vec3(vehicle.orth)*sound_manager->getLocalPositionY(sound_id)+
++                    vsg::vec3(vehicle.up)*sound_manager->getLocalPositionZ(sound_id);
++                sound_manager->setPosition(sound_id,pos.x,pos.y,pos.z);
+             }
+-            if (update_state)
+-            {
+-                sound_manager->setVelocity(sound_id, vehicles[i].velocity.x, vehicles[i].velocity.y, vehicles[i].velocity.z);
+-
+-                const std::size_t signal_id = sound_manager->getSignalID(sound_id);
+-                if (signal_id < state_front.vehicles[i].analogSignal.size())
+-                    sound_manager->setSoundSignal(sound_id, state_front.vehicles[i].analogSignal[signal_id]);
+-                else
+-                    sound_manager->setSoundSignal(sound_id, 0.0f);
+-            }
+-        }
+-    }
+-}
+-
+-//------------------------------------------------------------------------------
+-//
+-//------------------------------------------------------------------------------
+-bool VehiclesHandler::selectNextTrain() noexcept
+-{
+-    const int prev_cur_vehicle = cur_vehicle;
+-
+-    // Переключаем на первый вагон предыдущего поезда
+-    if (vehicles[cur_vehicle].train_id <= 0)
+-    {
+-        const int new_train_id = update_trains.trains.size() - 1;
+-        cur_vehicle = update_trains.trains[new_train_id].first_vehicle_id;
+-    }
+-    else
+-    {
+-        const int new_train_id = vehicles[cur_vehicle].train_id - 1;
+-        cur_vehicle = update_trains.trains[new_train_id].first_vehicle_id;
+-    }
+-
+-    return (cur_vehicle != prev_cur_vehicle);
+-}
+-
+-//------------------------------------------------------------------------------
+-//
+-//------------------------------------------------------------------------------
+-bool VehiclesHandler::selectPrevTrain() noexcept
+-{
+-    const int prev_cur_vehicle = cur_vehicle;
+-
+-    // Переключаем на первый вагон следующего поезда
+-    if (static_cast<std::size_t>(vehicles[cur_vehicle].train_id) >= (update_trains.trains.size() - 1))
+-    {
+-        cur_vehicle = update_trains.trains[0].first_vehicle_id;
+-    }
+-    else
+-    {
+-        const int new_train_id = vehicles[cur_vehicle].train_id + 1;
+-        cur_vehicle = update_trains.trains[new_train_id].first_vehicle_id;
+-    }
+-
+-    return (cur_vehicle != prev_cur_vehicle);
+-}
+-
+-//------------------------------------------------------------------------------
+-//
+-//------------------------------------------------------------------------------
+-bool VehiclesHandler::selectNextVehicle() noexcept
+-{
+-    const int prev_cur_vehicle = cur_vehicle;
+-
+-    // Переключение по вагонам поезда вперёд
+-    if (vehicles[cur_vehicle].prev_vehicle >= 0)
+-    {
+-        cur_vehicle = vehicles[cur_vehicle].prev_vehicle;
+-    }
+-    else
+-    {
+-        // С первого вагона переключаемся на последний
+-        const int cur_train_id = vehicles[cur_vehicle].train_id;
+-        cur_vehicle = update_trains.trains[cur_train_id].last_vehicle_id;
+-    }
+-
+-    return (cur_vehicle != prev_cur_vehicle);
+-}
+-
+-//------------------------------------------------------------------------------
+-//
+-//------------------------------------------------------------------------------
+-bool VehiclesHandler::selectPrevVehicle() noexcept
+-{
+-    const int prev_cur_vehicle = cur_vehicle;
+-
+-    // Переключение по вагонам поезда назад
+-    if (vehicles[cur_vehicle].next_vehicle >= 0)
+-    {
+-        cur_vehicle = vehicles[cur_vehicle].next_vehicle;
+-    }
+-    else
+-    {
+-        // С последнего вагона переключаемся на первый
+-        const int cur_train_id = vehicles[cur_vehicle].train_id;
+-        cur_vehicle = update_trains.trains[cur_train_id].first_vehicle_id;
+-    }
+-
+-    return (cur_vehicle != prev_cur_vehicle);
+-}
+-
+-//------------------------------------------------------------------------------
+-//
+-//------------------------------------------------------------------------------
+-bool VehiclesHandler::selectControlVehicle() noexcept
+-{
+-    auto vehicle = getCurrentVehicle();
+-
+-    if (vehicle)
+-    {
+-        const int prev_contr_vehicle = controlled_vehicle;
+-        const int prev_contr_cabine = vehicle->controlled_cabine_idx;
+-
+-        // Берём контроль над данным вагоном
+-        controlled_vehicle = cur_vehicle;
+-        noteEvidenceControlInput(controlled_vehicle);
+-        // Берём контроль над данной кабиной
+-        vehicle->controlled_cabine_idx = vehicle->current_cabine_idx;
+-
+-        return (controlled_vehicle != prev_contr_vehicle) ||
+-               (vehicle->controlled_cabine_idx != prev_contr_cabine);
+-    }
+-    return false;
+-}
+-
+-//------------------------------------------------------------------------------
+-//
+-//------------------------------------------------------------------------------
+-bool VehiclesHandler::returnToControlledVehicle() noexcept
+-{
+-    const int prev_cur_vehicle = cur_vehicle;
+-
+-    // Возврат к управляемому вагону
+-    cur_vehicle = controlled_vehicle;
+-
+-    return (cur_vehicle != prev_cur_vehicle);
+-}
+-
+-//------------------------------------------------------------------------------
+-//
+-//------------------------------------------------------------------------------
+-bool VehiclesHandler::load(
+-    QByteArray& data,
+-    const settings_t& settings,
+-    vsg::ref_ptr<vsg::Options> options
+-)
+-{
+-    vehicles_info.deserialize(data);
+-    if (vehicles_info.vehicles.empty())
+-    {
+-        LOG_WARN("Server has not any vehicles");
+-        return false;
+-    }
+-
+-    const std::size_t vehicle_count = vehicles_info.vehicles.size();
+-    LOG_INFO("Got info about %u vehicles from server", vehicle_count);
+-
+-    vehicles.reserve(vehicle_count);ngSoundPoses.clear();
+-    vehicles_node->children.reserve(vehicle_count);
+-    unsigned ngRefinedInitialBounds=0;
+-
+-    for (std::size_t i = 0; i < vehicle_count; ++i)
+-    {
+-        const std::string cfg_dir = vehicles_info.vehicles[i].vehicle_config_dir.toStdString();
+-        const std::string cfg_file = vehicles_info.vehicles[i].vehicle_config_file.toStdString();
+-        const double veh_len = vehicles_info.vehicles[i].vehicle_length;
+-
+-        vehicles.emplace_back(VehicleExterior());
+-        VehicleExterior& vehicle_exterior = vehicles.back();
+-        vehicle_exterior.ngWeakCabCulling=ngWeakCabCulling;
+-        vehicle_exterior.driver_pos[vehicle_exterior.current_cabine_idx] = settings.cabine_default_pos;
+-        vehicle_exterior.saved_cabine_cam_fov = settings.fovy;
+-
+-        if (vehicle_exterior.loadVehicle(cfg_dir, cfg_file, sound_manager, options))
+-        {
+-            LOG_INFO("Added vehicle %u / %u with model from %s / %s.xml",
+-                     i + 1, vehicle_count, cfg_dir.c_str(), cfg_file.c_str());
+-        }
+-        else
+-        {
+-            LOG_WARN("Added vehicle %u / %u. Fail to load model from %s / %s.xml",
+-                     i + 1, vehicle_count, cfg_dir.c_str(), cfg_file.c_str());
+-        }
+-
+-        if(ngWeakCabCulling)ngRefinedInitialBounds+=unsigned(vehicle_exterior.applyWeakInitialBounds(veh_len));
+-        vehicle_exterior.cullnode->bound = vsg::dsphere(0.0, 0.0, 0.0, veh_len);
+-        vehicle_exterior.cullnode->child = vehicle_exterior.transform;
+-        if(vehicle_exterior.ngSeparateCabGate){
+-            ngCabGateVehicles.push_back(i);
+-            // No position yet: keep only the current/controlled interior active.
+-            if(int(i)==cur_vehicle||int(i)==controlled_vehicle)
+-                vehicle_exterior.ngSeparateCabGate->setAllChildren(true);
+-        }
+-        vehicles_node->addChild(vehicle_exterior.cullnode);
+-    }
+-    if(ngWeakCabCulling)LOG_INFO("NG weak initial rolling bounds: %u refined",ngRefinedInitialBounds);
+-    return true;
+-}
+-
+-//------------------------------------------------------------------------------
+-//
+-//------------------------------------------------------------------------------
+-void VehiclesHandler::setCurrentVehicle(int vehicle_idx)
+-{
+-    if (vehicle_idx < 0 || static_cast<size_t>(vehicle_idx) >= vehicles.size())
+-    {
+-        return;
+-    }
+-
+-    cur_vehicle = vehicle_idx;
+-}
+-
+-//------------------------------------------------------------------------------
+-//
+-//------------------------------------------------------------------------------
+-void VehiclesHandler::slotGetTrainsData(QByteArray &data)
+-{
+-    update_trains.deserialize(data);
+-/*
+-    QString msg = "";
+-    msg += "Trains(";
+-    msg += QString::number(update_trains.trains.size());
+-    msg += "):";
+-    for (size_t i = 0; i < update_trains.trains.size(); ++i)
+-    {
+-        msg += "\n";
+-        msg += update_trains.trains[i].train_name;
+-        msg += ":";
+-        msg += QString::number(update_trains.trains[i].first_vehicle_id);
+-        msg += ",";
+-        msg += QString::number(update_trains.trains[i].last_vehicle_id);
+-    }
+-    LOG_INFO("%s", msg.toStdString().c_str());
+-*/
+-}
+-
+-//------------------------------------------------------------------------------
+-//
+-//------------------------------------------------------------------------------
+-void VehiclesHandler::slotGetTrainProfileData(QByteArray &data)
+-{
+-    simulator_train_profile_update_t profile;
+-    profile.deserialize(data);
+-
+-    QMutexLocker locker(&profiles_mutex);
+-    train_profiles.insert(profile.train_id, profile);
+-}
+-
+-//------------------------------------------------------------------------------
+-//
+-//------------------------------------------------------------------------------
+-bool VehiclesHandler::getTrainProfile(int train_id,
+-                                     simulator_train_profile_update_t& out) const
+-{
+-    QMutexLocker locker(&profiles_mutex);
+-
+-    auto it = train_profiles.constFind(train_id);
+-    if (it == train_profiles.constEnd())
+-    {
+-        return false;
+-    }
+-
+-    out = it.value();
+-    return true;
+-}
+-
+-//------------------------------------------------------------------------------
+-//
+-//------------------------------------------------------------------------------
+-void VehiclesHandler::slotGetVehiclesPosData(QByteArray& data)
+-{
+-    const size_t slot = pos_write.load(std::memory_order_relaxed) % POS_BUF_SIZE;
+-    pos_buf[slot].deserialize(data);
+-
+-    if (pos_buf[slot].vehicles.size() != vehicles.size())
+-    {
+-        LOG_WARN("Fail to update: get %zu positions but there are %zu vehicles",
+-                 pos_buf[slot].vehicles.size(), vehicles.size());
+-        return;
+-    }
+-
+-    // Exponential smoothing of time offset (converges quickly during startup)
+-    const size_t count = pos_count.load(std::memory_order_relaxed);
+-    const double alpha = (count < 3) ? 0.5 : 0.05;
+-    const double td = time_difference.load(std::memory_order_relaxed);
+-    const double rt = ref_time.load(std::memory_order_relaxed);
+-    time_difference.store(td * (1.0 - alpha) +
+-        (pos_buf[slot].sim_time.simulation_seconds - rt - settings_delay) * alpha,
+-        std::memory_order_relaxed);
+-
+-    // Publish: data is fully written, now make it visible to the reader
+-    const size_t new_write = pos_write.load(std::memory_order_relaxed) + 1;
+-    pos_write.store(new_write, std::memory_order_release);
+-    if (count < POS_BUF_SIZE)
+-        pos_count.store(count + 1, std::memory_order_release);
+-
+-    // Initialize read heads once we have enough frames
+-    if (count + 1 == 3)
+-    {
+-        pos_read_prev = new_write - 3;
+-        pos_read      = new_write - 2;
+-    }
+-}
+-
+-//------------------------------------------------------------------------------
+-//
+-//------------------------------------------------------------------------------
+-void VehiclesHandler::slotGetVehiclesStateData(QByteArray& data)
+-{
+-    if (is_new_state)
+-        return;
+-
+-    state_back.deserialize(data);
+-    if (state_back.vehicles.size() == vehicles.size())
+-    {
+-        is_new_state = true;
+-    }
+-    else
+-    {
+-        LOG_WARN("Fail to update: get %zu states but there are %zu vehicles",
+-                 state_back.vehicles.size(), vehicles.size());
+-        is_new_state = false;
+-    }
+-}
+-
+-//------------------------------------------------------------------------------
+-//
+-//------------------------------------------------------------------------------
+-void VehiclesHandler::slotGetVehicleControlled(QByteArray& data)
+-{
+-    if (!isUpdated())
+-        return;
+-
+-    // Parse once, checking validity before using the packet as evidence.
+-    QDataStream stream(data);
+-    stream >> vehicle_controlled.current_vehicle >> vehicle_controlled.currentDebugMsg
+-           >> vehicle_controlled.controlled_vehicle >> vehicle_controlled.controlledDebugMsg;
+-    if(stream.status()==QDataStream::Ok)
+-        evidenceControlTimestamp=std::chrono::steady_clock::now();
+-    else
+-        resetEvidenceControl();
+-    if ((vehicle_controlled.controlled_vehicle >= 0) &&
+-        (static_cast<std::size_t>(vehicle_controlled.controlled_vehicle) < vehicles.size()) &&
+-        (vehicle_controlled.current_vehicle >= 0) &&
+-        (static_cast<std::size_t>(vehicle_controlled.current_vehicle) < vehicles.size()))
+-    {
+-        updateDebugString();
+-    }
+-}
+-
+-//------------------------------------------------------------------------------
+-//
+-//------------------------------------------------------------------------------
+-void VehiclesHandler::advanceInterpolation(double client_time)
+-{
+-    // Advance read head until pos_read is the first frame with time >= client_time
+-    // but don't go past the latest written frame.
+-    // pos_write is atomic — snapshot it once to avoid torn reads in the loop.
+-    const size_t write_snapshot = pos_write.load(std::memory_order_acquire);
+-    if (write_snapshot == 0)
+-        return;
+-    const size_t latest = write_snapshot - 1;
+-    while (pos_read < latest &&
+-           client_time >= pos_buf[pos_read % POS_BUF_SIZE].sim_time.simulation_seconds)
+-    {
+-        pos_read_prev = pos_read;
+-        ++pos_read;
+-    }
+-}
+-
+-//------------------------------------------------------------------------------
+-//
+-//------------------------------------------------------------------------------
+-void VehiclesHandler::updateDebugString()
+-{
+-    const size_t w = pos_write.load(std::memory_order_acquire);
+-    if (w == 0)
+-        return;
+-
+-    auto& latest = pos_buf[(w - 1) % POS_BUF_SIZE];
+-
+-    // Дата-время сервера
+-    debug_message = latest.sim_time.getString() + "\n";
+-
+-    const int current = vehicle_controlled.current_vehicle;
+-    if (current >= 0
+-        && static_cast<std::size_t>(current) < state_front.vehicles.size()
+-        && static_cast<std::size_t>(current) < latest.vehicles.size())
+-    {
+-        const int current_train = state_front.vehicles[current].train_id;
+-        const auto& new_pos_data = latest.vehicles[current];
+-        debug_message += QString("Данная ПЕ: %1 | Поезд %2 | pos{%3,%4,%5} | dir{%6,%7,%8}\n")
+-            .arg(current, 3)
+-            .arg(current_train, 3)
+-            .arg(new_pos_data.position_x, 8, 'f', 1)
+-            .arg(new_pos_data.position_y, 8, 'f', 1)
+-            .arg(new_pos_data.position_z, 8, 'f', 1)
+-            .arg(new_pos_data.orth_x, 6, 'f', 3)
+-            .arg(new_pos_data.orth_y, 6, 'f', 3)
+-            .arg(new_pos_data.orth_z, 6, 'f', 3);
+-
+-        debug_message += vehicle_controlled.currentDebugMsg + QString("\n");
+-    }
+-    else
+-    {
+-        debug_message += QString("\n\n");
+-    }
+-
+-    const int control = vehicle_controlled.controlled_vehicle;
+-    if (control >= 0
+-        && control < state_front.vehicles.size()
+-        && control < latest.vehicles.size())
+-    {
+-        const int control_train = state_front.vehicles[control].train_id;
+-        const auto& new_pos_data = latest.vehicles[control];
+-        debug_message += QString("\nУправляемая ПЕ: %1 | Поезд %2 | pos{%3,%4,%5} | dir{%6,%7,%8}\n")
+-            .arg(control, 3)
+-            .arg(control_train, 3)
+-            .arg(new_pos_data.position_x, 8, 'f', 1)
+-            .arg(new_pos_data.position_y, 8, 'f', 1)
+-            .arg(new_pos_data.position_z, 8, 'f', 1)
+-            .arg(new_pos_data.orth_x, 6, 'f', 3)
+-            .arg(new_pos_data.orth_y, 6, 'f', 3)
+-            .arg(new_pos_data.orth_z, 6, 'f', 3);
+-
+-        debug_message += vehicle_controlled.controlledDebugMsg;
+-    }
+-    else
+-    {
+-        debug_message += QString("\nУправляемая ПЕ: не выбрана\nНажмите Enter, чтобы управлять данной ПЕ");
+-    }
+-}
+-
+-void VehiclesHandler::updateWeakCabCulling(const vsg::dvec3& eye)
+-{
+-    if(ngCabGateVehicles.empty())return;
+-    const bool positionsReady=isUpdated();
+-    std::size_t visible=0;
+-    for(auto i:ngCabGateVehicles){
+-        if(i>=vehicles.size())continue;
+-        const bool required=int(i)==cur_vehicle||int(i)==controlled_vehicle;
+-        auto& v=vehicles[i];
+-        if(!positionsReady){
+-            // Unknown positions cannot be treated as the origin.
+-            v.ngSeparateCabGate->setAllChildren(required);
+-            if(required)++visible;
+-        }else if(v.updateWeakCabVisibility(eye,required))++visible;
+-    }
+-    const auto now=std::chrono::steady_clock::now();
+-    if(visible!=ngLastVisibleCabGates&&(ngLastCabGateLog.time_since_epoch().count()==0||now-ngLastCabGateLog>=std::chrono::seconds(2))){
+-        ngLastVisibleCabGates=visible;ngLastCabGateLog=now;
+-        LOG_INFO("NG separate cab culling: visible=%u total=%u",unsigned(visible),unsigned(ngCabGateVehicles.size()));
+-    }
++            if (update_state)
++            {
++                sound_manager->setVelocity(sound_id, vehicles[i].velocity.x, vehicles[i].velocity.y, vehicles[i].velocity.z);
++
++                const std::size_t signal_id = sound_manager->getSignalID(sound_id);
++                if (signal_id < state_front.vehicles[i].analogSignal.size())
++                    sound_manager->setSoundSignal(sound_id, state_front.vehicles[i].analogSignal[signal_id]);
++                else
++                    sound_manager->setSoundSignal(sound_id, 0.0f);
++            }
++        }
++    }
++}
++
++//------------------------------------------------------------------------------
++//
++//------------------------------------------------------------------------------
++bool VehiclesHandler::selectNextTrain() noexcept
++{
++    const int prev_cur_vehicle = cur_vehicle;
++
++    // Переключаем на первый вагон предыдущего поезда
++    if (vehicles[cur_vehicle].train_id <= 0)
++    {
++        const int new_train_id = update_trains.trains.size() - 1;
++        cur_vehicle = update_trains.trains[new_train_id].first_vehicle_id;
++    }
++    else
++    {
++        const int new_train_id = vehicles[cur_vehicle].train_id - 1;
++        cur_vehicle = update_trains.trains[new_train_id].first_vehicle_id;
++    }
++
++    return (cur_vehicle != prev_cur_vehicle);
++}
++
++//------------------------------------------------------------------------------
++//
++//------------------------------------------------------------------------------
++bool VehiclesHandler::selectPrevTrain() noexcept
++{
++    const int prev_cur_vehicle = cur_vehicle;
++
++    // Переключаем на первый вагон следующего поезда
++    if (static_cast<std::size_t>(vehicles[cur_vehicle].train_id) >= (update_trains.trains.size() - 1))
++    {
++        cur_vehicle = update_trains.trains[0].first_vehicle_id;
++    }
++    else
++    {
++        const int new_train_id = vehicles[cur_vehicle].train_id + 1;
++        cur_vehicle = update_trains.trains[new_train_id].first_vehicle_id;
++    }
++
++    return (cur_vehicle != prev_cur_vehicle);
++}
++
++//------------------------------------------------------------------------------
++//
++//------------------------------------------------------------------------------
++bool VehiclesHandler::selectNextVehicle() noexcept
++{
++    const int prev_cur_vehicle = cur_vehicle;
++
++    // Переключение по вагонам поезда вперёд
++    if (vehicles[cur_vehicle].prev_vehicle >= 0)
++    {
++        cur_vehicle = vehicles[cur_vehicle].prev_vehicle;
++    }
++    else
++    {
++        // С первого вагона переключаемся на последний
++        const int cur_train_id = vehicles[cur_vehicle].train_id;
++        cur_vehicle = update_trains.trains[cur_train_id].last_vehicle_id;
++    }
++
++    return (cur_vehicle != prev_cur_vehicle);
++}
++
++//------------------------------------------------------------------------------
++//
++//------------------------------------------------------------------------------
++bool VehiclesHandler::selectPrevVehicle() noexcept
++{
++    const int prev_cur_vehicle = cur_vehicle;
++
++    // Переключение по вагонам поезда назад
++    if (vehicles[cur_vehicle].next_vehicle >= 0)
++    {
++        cur_vehicle = vehicles[cur_vehicle].next_vehicle;
++    }
++    else
++    {
++        // С последнего вагона переключаемся на первый
++        const int cur_train_id = vehicles[cur_vehicle].train_id;
++        cur_vehicle = update_trains.trains[cur_train_id].first_vehicle_id;
++    }
++
++    return (cur_vehicle != prev_cur_vehicle);
++}
++
++//------------------------------------------------------------------------------
++//
++//------------------------------------------------------------------------------
++bool VehiclesHandler::selectControlVehicle() noexcept
++{
++    auto vehicle = getCurrentVehicle();
++
++    if (vehicle)
++    {
++        const int prev_contr_vehicle = controlled_vehicle;
++        const int prev_contr_cabine = vehicle->controlled_cabine_idx;
++
++        // Берём контроль над данным вагоном
++        controlled_vehicle = cur_vehicle;
++        noteEvidenceControlInput(controlled_vehicle);
++        // Берём контроль над данной кабиной
++        vehicle->controlled_cabine_idx = vehicle->current_cabine_idx;
++
++        return (controlled_vehicle != prev_contr_vehicle) ||
++               (vehicle->controlled_cabine_idx != prev_contr_cabine);
++    }
++    return false;
++}
++
++//------------------------------------------------------------------------------
++//
++//------------------------------------------------------------------------------
++bool VehiclesHandler::returnToControlledVehicle() noexcept
++{
++    const int prev_cur_vehicle = cur_vehicle;
++
++    // Возврат к управляемому вагону
++    if (controlled_vehicle < 0 || static_cast<size_t>(controlled_vehicle) >= vehicles.size())
++        return false;
++    cur_vehicle = controlled_vehicle;
++    return (cur_vehicle != prev_cur_vehicle);
++}
++
++//------------------------------------------------------------------------------
++//
++//------------------------------------------------------------------------------
++bool VehiclesHandler::load(
++    QByteArray& data,
++    const settings_t& settings,
++    vsg::ref_ptr<vsg::Options> options
++)
++{
++    vehicles_info.deserialize(data);
++    if (vehicles_info.vehicles.empty())
++    {
++        LOG_WARN("Server has not any vehicles");
++        return false;
++    }
++
++    const std::size_t vehicle_count = vehicles_info.vehicles.size();
++    LOG_INFO("Got info about %u vehicles from server", vehicle_count);
++
++    vehicles.reserve(vehicle_count);ngSoundPoses.clear();
++    vehicles_node->children.reserve(vehicle_count);
++    unsigned ngRefinedInitialBounds=0;
++
++    for (std::size_t i = 0; i < vehicle_count; ++i)
++    {
++        const std::string cfg_dir = vehicles_info.vehicles[i].vehicle_config_dir.toStdString();
++        const std::string cfg_file = vehicles_info.vehicles[i].vehicle_config_file.toStdString();
++        const double veh_len = vehicles_info.vehicles[i].vehicle_length;
++
++        vehicles.emplace_back(VehicleExterior());
++        VehicleExterior& vehicle_exterior = vehicles.back();
++        vehicle_exterior.ngWeakCabCulling=ngWeakCabCulling;
++        vehicle_exterior.driver_pos[vehicle_exterior.current_cabine_idx] = settings.cabine_default_pos;
++        vehicle_exterior.saved_cabine_cam_fov = settings.fovy;
++
++        if (vehicle_exterior.loadVehicle(cfg_dir, cfg_file, sound_manager, options))
++        {
++            LOG_INFO("Added vehicle %u / %u with model from %s / %s.xml",
++                     i + 1, vehicle_count, cfg_dir.c_str(), cfg_file.c_str());
++        }
++        else
++        {
++            LOG_WARN("Added vehicle %u / %u. Fail to load model from %s / %s.xml",
++                     i + 1, vehicle_count, cfg_dir.c_str(), cfg_file.c_str());
++        }
++
++        if(ngWeakCabCulling)ngRefinedInitialBounds+=unsigned(vehicle_exterior.applyWeakInitialBounds(veh_len));
++        vehicle_exterior.cullnode->bound = vsg::dsphere(0.0, 0.0, 0.0, veh_len);
++        vehicle_exterior.cullnode->child = vehicle_exterior.transform;
++        if(vehicle_exterior.ngSeparateCabGate){
++            ngCabGateVehicles.push_back(i);
++            // No position yet: keep only the current/controlled interior active.
++            if(int(i)==cur_vehicle||int(i)==controlled_vehicle)
++                vehicle_exterior.ngSeparateCabGate->setAllChildren(true);
++        }
++        vehicles_node->addChild(vehicle_exterior.cullnode);
++    }
++    if(ngWeakCabCulling)LOG_INFO("NG weak initial rolling bounds: %u refined",ngRefinedInitialBounds);
++    return true;
++}
++
++//------------------------------------------------------------------------------
++//
++//------------------------------------------------------------------------------
++void VehiclesHandler::setCurrentVehicle(int vehicle_idx)
++{
++    if (vehicle_idx < 0 || static_cast<size_t>(vehicle_idx) >= vehicles.size())
++    {
++        return;
++    }
++
++    cur_vehicle = vehicle_idx;
++}
++
++//------------------------------------------------------------------------------
++//
++//------------------------------------------------------------------------------
++void VehiclesHandler::slotGetTrainsData(QByteArray &data)
++{
++    if (!accept_updates) return;
++    update_trains.deserialize(data);
++    fresh_trains_received = !update_trains.trains.empty();
++/*
++    QString msg = "";
++    msg += "Trains(";
++    msg += QString::number(update_trains.trains.size());
++    msg += "):";
++    for (size_t i = 0; i < update_trains.trains.size(); ++i)
++    {
++        msg += "\n";
++        msg += update_trains.trains[i].train_name;
++        msg += ":";
++        msg += QString::number(update_trains.trains[i].first_vehicle_id);
++        msg += ",";
++        msg += QString::number(update_trains.trains[i].last_vehicle_id);
++    }
++    LOG_INFO("%s", msg.toStdString().c_str());
++*/
++}
++
++//------------------------------------------------------------------------------
++//
++//------------------------------------------------------------------------------
++void VehiclesHandler::slotGetTrainProfileData(QByteArray &data)
++{
++    if (!accept_updates) return;
++    simulator_train_profile_update_t profile;
++    profile.deserialize(data);
++
++    QMutexLocker locker(&profiles_mutex);
++    train_profiles.insert(profile.train_id, profile);
++}
++
++//------------------------------------------------------------------------------
++//
++//------------------------------------------------------------------------------
++bool VehiclesHandler::getTrainProfile(int train_id,
++                                     simulator_train_profile_update_t& out) const
++{
++    QMutexLocker locker(&profiles_mutex);
++
++    auto it = train_profiles.constFind(train_id);
++    if (it == train_profiles.constEnd())
++    {
++        return false;
++    }
++
++    out = it.value();
++    return true;
++}
++
++//------------------------------------------------------------------------------
++//
++//------------------------------------------------------------------------------
++void VehiclesHandler::slotGetVehiclesPosData(QByteArray& data)
++{
++    if (!accept_updates) return;
++    const size_t slot = pos_write.load(std::memory_order_relaxed) % POS_BUF_SIZE;
++    pos_buf[slot].deserialize(data);
++
++    if (pos_buf[slot].vehicles.size() != vehicles.size())
++    {
++        LOG_WARN("Fail to update: get %zu positions but there are %zu vehicles",
++                 pos_buf[slot].vehicles.size(), vehicles.size());
++        return;
++    }
++
++    const double sim_seconds = pos_buf[slot].sim_time.simulation_seconds;
++    if (!std::isfinite(sim_seconds) || (last_simulation_time >= 0.0 && sim_seconds + 0.1 < last_simulation_time))
++    {
++        reconnect_time_rewound = true;
++        LOG_ERROR("NG reconnect: simulation clock moved backwards; restart required");
++        return;
++    }
++    last_simulation_time = std::max(last_simulation_time, sim_seconds);
++    // Exponential smoothing of time offset (converges quickly during startup)
++    const size_t count = pos_count.load(std::memory_order_relaxed);
++    const double alpha = (count < 3) ? 0.5 : 0.05;
++    const double td = time_difference.load(std::memory_order_relaxed);
++    const double rt = ref_time.load(std::memory_order_relaxed);
++    time_difference.store(td * (1.0 - alpha) +
++        (pos_buf[slot].sim_time.simulation_seconds - rt - settings_delay) * alpha,
++        std::memory_order_relaxed);
++
++    // Publish: data is fully written, now make it visible to the reader
++    const size_t new_write = pos_write.load(std::memory_order_relaxed) + 1;
++    pos_write.store(new_write, std::memory_order_release);
++    if (count < POS_BUF_SIZE)
++        pos_count.store(count + 1, std::memory_order_release);
++
++    // Initialize read heads once we have enough frames
++    if (count + 1 == 3)
++    {
++        pos_read_prev = new_write - 3;
++        pos_read      = new_write - 2;
++    }
++}
++
++//------------------------------------------------------------------------------
++//
++//------------------------------------------------------------------------------
++void VehiclesHandler::slotGetVehiclesStateData(QByteArray& data)
++{
++    if (!accept_updates) return;
++    if (is_new_state)
++        return;
++
++    state_back.deserialize(data);
++    if (state_back.vehicles.size() == vehicles.size())
++    {
++        fresh_state_received = true;
++        is_new_state = true;
++    }
++    else
++    {
++        LOG_WARN("Fail to update: get %zu states but there are %zu vehicles",
++                 state_back.vehicles.size(), vehicles.size());
++        is_new_state = false;
++    }
++}
++
++//------------------------------------------------------------------------------
++//
++//------------------------------------------------------------------------------
++void VehiclesHandler::slotGetVehicleControlled(QByteArray& data)
++{
++    if (!accept_updates) return;
++    if (!isUpdated())
++        return;
++
++    // Parse once, checking validity before using the packet as evidence.
++    QDataStream stream(data);
++    stream >> vehicle_controlled.current_vehicle >> vehicle_controlled.currentDebugMsg
++           >> vehicle_controlled.controlled_vehicle >> vehicle_controlled.controlledDebugMsg;
++    if(stream.status()==QDataStream::Ok)
++        evidenceControlTimestamp=std::chrono::steady_clock::now();
++    else
++        resetEvidenceControl();
++    if ((vehicle_controlled.controlled_vehicle >= 0) &&
++        (static_cast<std::size_t>(vehicle_controlled.controlled_vehicle) < vehicles.size()) &&
++        (vehicle_controlled.current_vehicle >= 0) &&
++        (static_cast<std::size_t>(vehicle_controlled.current_vehicle) < vehicles.size()))
++    {
++        updateDebugString();
++    }
++}
++
++//------------------------------------------------------------------------------
++//
++//------------------------------------------------------------------------------
++void VehiclesHandler::advanceInterpolation(double client_time)
++{
++    // Advance read head until pos_read is the first frame with time >= client_time
++    // but don't go past the latest written frame.
++    // pos_write is atomic — snapshot it once to avoid torn reads in the loop.
++    const size_t write_snapshot = pos_write.load(std::memory_order_acquire);
++    if (write_snapshot == 0)
++        return;
++    const size_t latest = write_snapshot - 1;
++    while (pos_read < latest &&
++           client_time >= pos_buf[pos_read % POS_BUF_SIZE].sim_time.simulation_seconds)
++    {
++        pos_read_prev = pos_read;
++        ++pos_read;
++    }
++}
++
++//------------------------------------------------------------------------------
++//
++//------------------------------------------------------------------------------
++void VehiclesHandler::updateDebugString()
++{
++    const size_t w = pos_write.load(std::memory_order_acquire);
++    if (w == 0)
++        return;
++
++    auto& latest = pos_buf[(w - 1) % POS_BUF_SIZE];
++
++    // Дата-время сервера
++    debug_message = latest.sim_time.getString() + "\n";
++
++    const int current = vehicle_controlled.current_vehicle;
++    if (current >= 0
++        && static_cast<std::size_t>(current) < state_front.vehicles.size()
++        && static_cast<std::size_t>(current) < latest.vehicles.size())
++    {
++        const int current_train = state_front.vehicles[current].train_id;
++        const auto& new_pos_data = latest.vehicles[current];
++        debug_message += QString("Данная ПЕ: %1 | Поезд %2 | pos{%3,%4,%5} | dir{%6,%7,%8}\n")
++            .arg(current, 3)
++            .arg(current_train, 3)
++            .arg(new_pos_data.position_x, 8, 'f', 1)
++            .arg(new_pos_data.position_y, 8, 'f', 1)
++            .arg(new_pos_data.position_z, 8, 'f', 1)
++            .arg(new_pos_data.orth_x, 6, 'f', 3)
++            .arg(new_pos_data.orth_y, 6, 'f', 3)
++            .arg(new_pos_data.orth_z, 6, 'f', 3);
++
++        debug_message += vehicle_controlled.currentDebugMsg + QString("\n");
++    }
++    else
++    {
++        debug_message += QString("\n\n");
++    }
++
++    const int control = vehicle_controlled.controlled_vehicle;
++    if (control >= 0
++        && control < state_front.vehicles.size()
++        && control < latest.vehicles.size())
++    {
++        const int control_train = state_front.vehicles[control].train_id;
++        const auto& new_pos_data = latest.vehicles[control];
++        debug_message += QString("\nУправляемая ПЕ: %1 | Поезд %2 | pos{%3,%4,%5} | dir{%6,%7,%8}\n")
++            .arg(control, 3)
++            .arg(control_train, 3)
++            .arg(new_pos_data.position_x, 8, 'f', 1)
++            .arg(new_pos_data.position_y, 8, 'f', 1)
++            .arg(new_pos_data.position_z, 8, 'f', 1)
++            .arg(new_pos_data.orth_x, 6, 'f', 3)
++            .arg(new_pos_data.orth_y, 6, 'f', 3)
++            .arg(new_pos_data.orth_z, 6, 'f', 3);
++
++        debug_message += vehicle_controlled.controlledDebugMsg;
++    }
++    else
++    {
++        debug_message += QString("\nУправляемая ПЕ: не выбрана\nНажмите Enter, чтобы управлять данной ПЕ");
++    }
++}
++
++void VehiclesHandler::updateWeakCabCulling(const vsg::dvec3& eye)
++{
++    if(ngCabGateVehicles.empty())return;
++    const bool positionsReady=isUpdated();
++    std::size_t visible=0;
++    for(auto i:ngCabGateVehicles){
++        if(i>=vehicles.size())continue;
++        const bool required=int(i)==cur_vehicle||int(i)==controlled_vehicle;
++        auto& v=vehicles[i];
++        if(!positionsReady){
++            // Unknown positions cannot be treated as the origin.
++            v.ngSeparateCabGate->setAllChildren(required);
++            if(required)++visible;
++        }else if(v.updateWeakCabVisibility(eye,required))++visible;
++    }
++    const auto now=std::chrono::steady_clock::now();
++    if(visible!=ngLastVisibleCabGates&&(ngLastCabGateLog.time_since_epoch().count()==0||now-ngLastCabGateLog>=std::chrono::seconds(2))){
++        ngLastVisibleCabGates=visible;ngLastCabGateLog=now;
++        LOG_INFO("NG separate cab culling: visible=%u total=%u",unsigned(visible),unsigned(ngCabGateVehicles.size()));
++    }
+ }

@@ -1,0 +1,214 @@
+#ifndef MY_GUI_H
+#define MY_GUI_H
+
+#include <vsg/commands/Command.h>
+#include <vsg/core/Inherit.h>
+#include <vsg/core/Object.h>
+#include <vsg/core/ref_ptr.h>
+#include <vsg/core/observer_ptr.h>
+#include <QString>
+
+#include <TrainsListWidget.h>
+#include <TrainProfileHintWidget.h>
+
+struct simulator_time_t;
+class NewSkybox;
+class Skybox;
+class Sun;
+class VehiclesHandler;
+class UpdateViewerHandler;
+class UpdateStatisticsHandler;
+class UpdateControlToServerHandler;
+class TcpClient;
+class TrafficLightsHandler;
+class StationsHandler;
+class TrainLabelsHandler;
+
+struct GUIParams final : public vsg::Inherit<vsg::Object, GUIParams>
+{
+    GUIParams() {}
+
+    vsg::observer_ptr<vsg::Viewer> viewer;
+    simulator_time_t* sim_time = nullptr;
+    int speed_factor = 1;
+
+    // Skybox *skybox = nullptr;
+    NewSkybox* new_skybox = nullptr;  // Owned by RouteViewer
+    VehiclesHandler *vehicles_handler = nullptr;
+    UpdateViewerHandler *viewer_handler = nullptr;
+    UpdateStatisticsHandler *statistics_handler = nullptr;
+    UpdateControlToServerHandler *controls_handler = nullptr;
+    TrafficLightsHandler *traffic_lights_handler = nullptr;
+    StationsHandler *stations_handler = nullptr;
+    TrainLabelsHandler *train_labels_handler = nullptr;
+    TcpClient *tcp_client = nullptr;
+
+    vsg::ref_ptr<Sun> sun;
+
+    double latitude = 47.2;
+    double longitude = 39.7;
+
+    int use_server_time = true;
+    int16_t year = 2000;
+    int16_t month = 1;
+    int16_t day = 1;
+    int16_t hour = 0;
+    int16_t minute = 0;
+    int16_t sec = 0;
+    int16_t msec = 0;
+
+    bool prev_Esc = false;
+    bool is_show_quit_dialog = false;
+
+    bool prev_F11 = false;
+    bool is_show_statistics = false;
+
+    bool prev_F10 = false;
+    bool is_show_settings = false;
+
+    bool prev_F9 = false;
+    bool is_show_debug_msg = false;
+
+    bool prev_F8 = false;
+    bool is_show_trane_rename_dialog = false;
+
+    // Local visual weather; no effect on server time, physics or signals.
+    bool ng_fog = false;
+    int ngWeatherVolume=70; // independent local audio level, relative to safe cap
+    bool ngWeatherAudioDucked=false;
+    bool ngGlassWipers=false;
+    bool ngTemWipersAvailable=false,ngTemWipersFront=false,ngTemWipersRear=false;
+    int ngTemWiperCab=0;
+    bool ngTepHeatAvailable=false,ngTepHeatFront=false,ngTepHeatRear=false,ngTepHeatPowered=false;
+    int ngTepHeatCab=0;
+    bool ngGlassAvailable=false;
+    bool ngGlassWiperAvailable=false;
+    float ngRoofExposure=1.0f;
+    float ngStaticLimit=0.0f,ngStaticConfigured=0.0f;
+    bool ngOnlineWeather=false;
+    bool ngSyncConfigured=false;
+    bool ngSyncConnected=false;
+    bool ngSyncDisconnect=false;
+    int ng_weather = 0;
+    int ng_season = 0; // 0 auto by server simulation date
+    int ngEffectiveSeason = 2;
+    bool ngSeasonTextures = false;
+    // Cloud speed is determined by weather, not by player settings.
+    bool prev_F7 = false;
+    bool is_show_HUD = false;
+
+    /// Флаги видимости виджетов HUD
+    bool hud_show_profile = false;
+    bool hud_show_timetable = false;
+    bool hud_timetable_full = false;
+    bool hud_show_weather = false;
+    bool hud_show_trains_list = false;
+    bool hud_show_stations = false;
+    bool hud_show_train_labels = false;
+
+    bool is_no_controlled = false;
+
+    bool is_no_cabine_control = false;
+
+    /// Дальность профиля пути назад/вперёд от середины поезда, м (запрос к серверу)
+    double train_profile_backward = 4000.0;
+    double train_profile_forward = 4000.0;
+
+    /// Цвета виджетов интерфейса (HUD), RGBA в диапазоне 0.0 - 1.0
+    ImVec4 hud_background = ImVec4(0.0f, 0.0f, 0.0f, 0.8f);
+    ImVec4 hud_text = ImVec4(1.0f, 1.0f, 1.0f, 1.0f);
+    ImVec4 hud_button_off = ImVec4(1.0f, 0.75f, 0.75f, 0.8f);
+    ImVec4 hud_button_on = ImVec4(0.75f, 1.0f, 0.75f, 0.8f);
+    ImVec4 hud_button_hovered = ImVec4(1.0f, 1.0f, 0.75f, 0.8f);
+    ImVec4 hud_button_inactive = ImVec4(0.3f, 0.3f, 0.3f, 0.8f);
+    ImVec4 hud_button_inactive_text = ImVec4(0.5f, 0.5f, 0.5f, 1.0f);
+
+    // Цвета выделения поездов и предупреждений
+    ImVec4 hud_current_train = ImVec4(1.0f, 1.0f, 0.0f, 1.0f);
+    ImVec4 hud_controlled_train = ImVec4(0.0f, 1.0f, 0.0f, 1.0f);
+    ImVec4 hud_warning_text = ImVec4(1.0f, 0.0f, 0.0f, 1.0f);
+
+    // Цвета строк графика
+    ImVec4 hud_timetable_delay = ImVec4(1.0f, 0.5f, 0.31f, 1.0f);
+    ImVec4 hud_timetable_past = ImVec4(0.0f, 0.5f, 0.0f, 1.0f);
+    ImVec4 hud_timetable_current = ImVec4(1.0f, 1.0f, 0.0f, 1.0f);
+    ImVec4 hud_timetable_future = ImVec4(0.5f, 0.5f, 0.5f, 1.0f);
+
+    // Цвета виджета профиля пути (RGBA, 0.0 - 1.0)
+    ImVec4 hud_train_profile_grid = ImVec4(0.353f, 0.353f, 0.353f, 0.588f);
+    ImVec4 hud_train_profile_grid_label = ImVec4(0.745f, 0.745f, 0.745f, 0.863f);
+    ImVec4 hud_train_profile_baseline = ImVec4(0.502f, 0.502f, 0.502f, 1.0f);
+    ImVec4 hud_train_profile_curve = ImVec4(0.0f, 0.4f, 0.8f, 1.0f);
+    ImVec4 hud_train_profile_uncontrolled = ImVec4(0.251f, 0.502f, 0.0f, 1.0f);
+    ImVec4 hud_train_profile_current = ImVec4(0.753f, 0.753f, 0.0f, 1.0f);
+    ImVec4 hud_train_profile_controlled = ImVec4(0.753f, 0.251f, 0.251f, 1.0f);
+    ImVec4 hud_train_profile_station_text = ImVec4(0.0f, 0.784f, 1.0f, 1.0f);
+    ImVec4 hud_train_profile_signal_body = ImVec4(0.863f, 0.863f, 0.863f, 1.0f);
+    ImVec4 hud_train_profile_signal_letter = ImVec4(1.0f, 1.0f, 1.0f, 1.0f);
+    ImVec4 hud_train_profile_speed_limit_border = ImVec4(0.353f, 0.353f, 0.353f, 0.588f);
+    ImVec4 hud_train_profile_speed_limit_fill = ImVec4(0.353f, 0.353f, 0.353f, 0.157f);
+    ImVec4 hud_train_profile_speed_limit_text = ImVec4(1.0f, 0.0f, 0.0f, 1.0f);
+    ImVec4 hud_train_profile_speed_limit_bg = ImVec4(1.0f, 1.0f, 1.0f, 1.0f);
+
+    QString status = "";
+    QString physicalDeviceName = "";
+};
+
+//------------------------------------------------------------------------------
+//
+//------------------------------------------------------------------------------
+class MyGui final : public vsg::Inherit<vsg::Command, MyGui>
+{
+public:
+    MyGui(vsg::ref_ptr<GUIParams> in_params, vsg::ref_ptr<vsg::Options> options = {});
+
+    void compile(vsg::Context& context) override;
+
+    void record(vsg::CommandBuffer& cb) const override;
+
+private:
+    vsg::ref_ptr<GUIParams> params;
+
+    mutable TrainsListWidget *_trains_list_widget = nullptr;
+
+    mutable TrainsListWidgetParams _trains_list_params;
+
+    mutable TrainProfileHintWidget *_train_profile_widget = nullptr;
+
+    mutable TrainProfileHintWidgetParams _train_profile_params;
+
+    ImFont* ng_ui_font = nullptr;
+    ImFont* ng_ui_bold_font = nullptr;
+    float font_size = 20.0f;    
+
+    void showStatus() const;
+
+    void showQuitDialog() const;
+
+    void showStatistics() const;
+
+    void showSettings() const;
+
+    void showDebugMsg() const;
+
+    void showNoControlled() const;
+
+    void showNoCabineControl() const;
+
+    void showTrainRenameDialog() const;
+
+    void showPauseState() const;
+
+    void showHUD() const;
+
+    void showTimetable() const;
+    void showWeather() const;
+
+    float hudTopOffset() const;
+
+    void printObject(const vsg::ref_ptr<vsg::Object>& object) const;
+
+    void check_date_time() const;
+};
+
+#endif // MY_GUI_H

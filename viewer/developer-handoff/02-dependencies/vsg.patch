@@ -1,0 +1,21 @@
+diff --git a/src/vsg/state/GraphicsPipeline.cpp b/src/vsg/state/GraphicsPipeline.cpp
+index eea4296..f9defb7 100644
+--- a/src/vsg/state/GraphicsPipeline.cpp
++++ b/src/vsg/state/GraphicsPipeline.cpp
+@@ -17,6 +17,7 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
+ #include <vsg/state/GraphicsPipeline.h>
+ #include <vsg/state/ViewportState.h>
+ #include <vsg/vk/Context.h>
++#include <cstdlib>
+ 
+ using namespace vsg;
+ 
+@@ -229,6 +230,8 @@ GraphicsPipeline::Implementation::Implementation(Context& context, Device* devic
+ {
+     VkGraphicsPipelineCreateInfo pipelineInfo = {};
+     pipelineInfo.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
++    // Diagnostic only: ask the Vulkan driver not to optimize the pipeline.
++    if (std::getenv("RRS_NG_DIAG_DISABLE_PIPELINE_OPT")) pipelineInfo.flags |= VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT;
+     pipelineInfo.layout = pipelineLayout->vk(device->deviceID);
+     pipelineInfo.renderPass = *renderPass;
+     pipelineInfo.subpass = subpass;

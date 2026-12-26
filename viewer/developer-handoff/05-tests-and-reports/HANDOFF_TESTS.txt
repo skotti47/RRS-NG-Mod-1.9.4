@@ -1,0 +1,55 @@
+CurveJoinTest.cpp => exit 0
+FPS 30 side -1 peak angular accel old/new 30.438/2.20469 rad/s^2
+FPS 30 side 1 peak angular accel old/new 30.438/2.20469 rad/s^2
+FPS 60 side -1 peak angular accel old/new 121.752/2.92686 rad/s^2
+FPS 60 side 1 peak angular accel old/new 121.752/2.92686 rad/s^2
+FPS 144 side -1 peak angular accel old/new 701.292/3.43343 rad/s^2
+FPS 144 side 1 peak angular accel old/new 701.292/3.43343 rad/s^2
+PASS step response, lateral joins, tangent motion, both directions, 30/60/144 FPS
+
+CabMotionFeedbackTest.cpp => exit -1073740791
+Assertion failed: o.pitch<0&&o.y>0, file 05-tests-and-reports\cab_motion_feedback_20261224_1013\CabMotionFeedbackTest.cpp, line 10
+
+CabPoseFilterTest.cpp => exit 0
+PASS bounded vertical stabilization, orientation and teleport reset
+
+NoRollTurnoutTest.cpp => exit 0
+vl60k pulse lateral 6.18823 mm; max step 0.215748 mm; extra pitch/roll/heave 0
+vl60pk pulse lateral 6.00258 mm; max step 0.209276 mm; extra pitch/roll/heave 0
+chs2t pulse lateral 5.44564 mm; max step 0.189858 mm; extra pitch/roll/heave 0
+ep1m pulse lateral 4.70306 mm; max step 0.163968 mm; extra pitch/roll/heave 0
+tep70 pulse lateral 5.38376 mm; max step 0.187701 mm; extra pitch/roll/heave 0
+tem15 pulse lateral 6.93082 mm; max step 0.241638 mm; extra pitch/roll/heave 0
+ra3-head pulse lateral 4.95058 mm; max step 0.172598 mm; extra pitch/roll/heave 0
+ra3-middle pulse lateral 4.95058 mm; max step 0.172598 mm; extra pitch/roll/heave 0
+cisterns pulse lateral 5.87882 mm; max step 0.204961 mm; extra pitch/roll/heave 0
+dvuxetagki pulse lateral 5.26 mm; max step 0.183386 mm; extra pitch/roll/heave 0
+imr_pass_rzd pulse lateral 5.07435 mm; max step 0.176913 mm; extra pitch/roll/heave 0
+PASS 11 profiles: no synthetic tilt at turnout
+
+WeatherTransitionTest.cpp => exit 0
+Weather transition math OK
+
+weather_test.cpp => exit 0
+strong shower 0.840..1.000; weak shower 0.248..0.400; all other presets preserved
+
+ng-turnouts.test.cjs => exit 0
+PASS real polygon 42 bindings, geometry partition/25 phases/materials; native transactional save 53 files/idempotency/rebind fallback; ZIP dependencies; external manifest protected
+
+terrain-season-variants.test.cjs => exit 0
+PASS native plan only manifest, paths and autumn alias, invalid-manifest preservation, archive dependency / byte preservation, cleanup safe
+
+CabMotionCurrentTest.cpp => exit 0
+vl60k straight lateral 1.5287 mm; switch 8.13422 mm; vertical 0 mm
+vl60pk straight lateral 1.5287 mm; switch 7.89019 mm; vertical 0 mm
+chs2t straight lateral 1.5287 mm; switch 7.15811 mm; vertical 0 mm
+ep1m straight lateral 1.5287 mm; switch 6.182 mm; vertical 0 mm
+tep70 straight lateral 1.5287 mm; switch 7.07677 mm; vertical 0 mm
+tem15 straight lateral 1.5287 mm; switch 9.11032 mm; vertical 0 mm
+ra3-head straight lateral 1.5287 mm; switch 6.50737 mm; vertical 0 mm
+ra3-middle straight lateral 1.5287 mm; switch 6.50737 mm; vertical 0 mm
+cisterns straight lateral 1.5287 mm; switch 7.7275 mm; vertical 0 mm
+dvuxetagki straight lateral 1.5287 mm; switch 6.91408 mm; vertical 0 mm
+imr_pass_rzd straight lateral 1.5287 mm; switch 6.67006 mm; vertical 0 mm
+PASS 11 profiles, straight, switch, curves, braking and stop
+

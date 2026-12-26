@@ -1,0 +1,1 @@
+{ "version": 1, "textures": { "textures/ground.ktx2": { "spring": "textures/terrain/spring/field.ktx2", "summer": "textures/terrain/summer/field.ktx2", "fall": "textures/terrain/fall/field.ktx2", "winter": "textures/terrain/winter/field.ktx2" } } }
