@@ -6,6 +6,8 @@
 #include "Logger.h"
 #include "NgGlassRain.h"
 #include "NgMirrorMask.h"
+#include "NgNyCabGarland.h"
+#include "NgNyAnchors.h"
 #include <cstdlib>
 
 #include <vsg/io/ReaderWriter.h>
@@ -275,20 +277,29 @@ vsg::ref_ptr<vsg::Node> AnimatedDatabasePager::loadAnimations(vsg::ref_ptr<Anima
                                            vsg::ref_ptr<vsg::Node> node)
 {
     aplod->animations_map->thread_safe_clear();
+    const auto actualFilename=aplod->filename.string();
+    const auto profileFilename=ngny::profilePath(actualFilename);
+    auto attachFestive=[&](vsg::ref_ptr<vsg::Node> model){
+        std::size_t nyGates=0;model=ngny::install(model,actualFilename,nyGates);
+        if(nyGates>0){auto* rig=model->getObject<ngny::Rig>(ngny::rigKey);
+            if(rig)ngny::readAnchors(actualFilename,*rig);
+            LOG_INFO("NG NY cab garlands attached: %s (%llu named gates, %llu dynamic PBR values, %llu light anchors)",actualFilename.c_str(),static_cast<unsigned long long>(nyGates),static_cast<unsigned long long>(rig?rig->materials.size():0),static_cast<unsigned long long>(rig?rig->centers.size():0));}
+        return model;
+    };
     const bool diagnosticNoGlass=std::getenv("RRS_NG_DYNAMIC_SOAK")&&std::getenv("RRS_NG_DIAG_DISABLE_GLASS");
 
     if (aplod->animations_dir.empty())
     {
-        if(!diagnosticNoGlass&&ngglass::supported(aplod->filename.string())&&!ngglass::legacyGlass(aplod->filename.string())){
+        if(!diagnosticNoGlass&&ngglass::supported(profileFilename)&&!ngglass::legacyGlass(profileFilename)){
             int q=2;if(aplod->options)aplod->options->getValue("ngGlassQuality",q);
-            node=ngstockwipers::copyForIndependentInstall(node,aplod->filename.string());
-            node=ngglass::install(node,q,aplod->filename.string(),_glassPipelineCache.get());
+            node=ngstockwipers::copyForIndependentInstall(node,profileFilename);
+            node=ngglass::install(node,q,profileFilename,_glassPipelineCache.get());
         }
-        if(!diagnosticNoGlass&&ngextwipers::family(aplod->filename.string())!=ngextwipers::Family::none){
-            node=ngextwipers::copyForIndependentInstall(node,aplod->filename.string());
-            ngextwipers::install(node,aplod->filename.string());
+        if(!diagnosticNoGlass&&ngextwipers::family(profileFilename)!=ngextwipers::Family::none){
+            node=ngextwipers::copyForIndependentInstall(node,profileFilename);
+            ngextwipers::install(node,profileFilename);
         }
-        return node;
+        return attachFestive(node);
     }
 
     {
@@ -309,11 +320,11 @@ vsg::ref_ptr<vsg::Node> AnimatedDatabasePager::loadAnimations(vsg::ref_ptr<Anima
     node->accept(fcav);
 
     int ngMirrors=0;if(aplod->options)aplod->options->getValue("ngMirrorQuality",ngMirrors);
-    if(ngMirrors>0)ngmirror::tagMirror(node,*pdo,aplod->filename.string());
-    const bool ngGlass=!diagnosticNoGlass&&ngglass::supported(aplod->filename.string());
-    if(ngGlass&&ngglass::legacyGlass(aplod->filename.string()))ngglass::markBlades(node,*pdo);
-    if(ngGlass)ngstockwipers::tag(node,*pdo,aplod->filename.string());
-    if(!diagnosticNoGlass)ngextwipers::tag(node,*pdo,aplod->filename.string());
+    if(ngMirrors>0)ngmirror::tagMirror(node,*pdo,profileFilename);
+    const bool ngGlass=!diagnosticNoGlass&&ngglass::supported(profileFilename);
+    if(ngGlass&&ngglass::legacyGlass(profileFilename))ngglass::markBlades(node,*pdo);
+    if(ngGlass)ngstockwipers::tag(node,*pdo,profileFilename);
+    if(!diagnosticNoGlass)ngextwipers::tag(node,*pdo,profileFilename);
     node->traverse(*pdo);
 
     // Copy all animated parts of shared model for independent behaviour
@@ -331,12 +342,12 @@ vsg::ref_ptr<vsg::Node> AnimatedDatabasePager::loadAnimations(vsg::ref_ptr<Anima
         node = copyop(node);
         fcav.reconfigure_animations();
     }
-    if(ngMirrors>0)ngmirror::wrapMirror(node,aplod->filename.string());
-    if(!diagnosticNoGlass)ngextwipers::install(node,aplod->filename.string());
-    if(ngGlass){int q=2;if(aplod->options)aplod->options->getValue("ngGlassQuality",q);node=ngglass::install(node,q,aplod->filename.string(),_glassPipelineCache.get());
+    if(ngMirrors>0)ngmirror::wrapMirror(node,profileFilename);
+    if(!diagnosticNoGlass)ngextwipers::install(node,profileFilename);
+    if(ngGlass){int q=2;if(aplod->options)aplod->options->getValue("ngGlassQuality",q);node=ngglass::install(node,q,profileFilename,_glassPipelineCache.get());
         if(auto* g=node->getObject<ngglass::Rain>(ngglass::objectKey))LOG_INFO("NG window precipitation attached to %s: %llu measured panes, wipers %d",aplod->filename.string().c_str(),(unsigned long long)g->measuredPaneCount(),int(g->wiperAvailable()));}
     trackAnimationResident(aplod);
-    return node;
+    return attachFestive(node);
 }
 
 //------------------------------------------------------------------------------

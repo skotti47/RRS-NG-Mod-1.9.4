@@ -1,5 +1,11 @@
 import pathlib as P,json,hashlib,collections,urllib.parse,os,struct,difflib,shutil,xml.etree.ElementTree as ET
-A=P.Path(r'C:\RRS\routes\rostovskij_uzel');B=P.Path(r'E:\Games\RRS\routes\rostovskij_uzel');C=P.Path(r'E:\RRS_Dev\RRS_1.10\routes\rostovskij_uzel');D=P.Path(__file__).parent/'payload'
+import argparse
+parser=argparse.ArgumentParser(description='Build the verified Rostov route delta from isolated input copies')
+parser.add_argument('--working-route',type=P.Path,required=True)
+parser.add_argument('--stock-route',type=P.Path,required=True)
+parser.add_argument('--second-stock-route',type=P.Path,required=True)
+parser.add_argument('--output',type=P.Path,default=P.Path(__file__).parent/'payload')
+args=parser.parse_args();A=args.working_route.resolve();B=args.stock_route.resolve();C=args.second_stock_route.resolve();D=args.output.resolve();D.mkdir(parents=True,exist_ok=True)
 sha=lambda p: hashlib.sha256(p.read_bytes()).hexdigest()
 J=json.loads((A/'ng_turnouts.json').read_text(encoding='utf-8-sig'));assert len(J['bindings'])==932 and len({(b['name'],b['direction']) for b in J['bindings']})==907
 refs={}

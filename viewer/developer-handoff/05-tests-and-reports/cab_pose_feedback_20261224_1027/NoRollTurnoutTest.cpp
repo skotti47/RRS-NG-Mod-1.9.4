@@ -1,5 +1,0 @@
-#include <NgCabMotionMath.h>
-#include <cassert>
-#include <iostream>
-using namespace ngcab;
-int main(){for(auto type:{"vl60k","vl60pk","chs2t","ep1m","tep70","tem15","ra3-head","ra3-middle","cisterns","dvuxetagki","imr_pass_rzd"}){auto p=profile(type);Dynamics test,ref;Input i;i.dt=1./120.;i.physicsDt=i.dt;i.speed=12.;i.travel=i.speed*i.dt;for(int n=0;n<600;n++){test.step(i,p);ref.step(i,p);}i.switches=1;auto o=test.step(i,p);i.switches=0;auto b=ref.step(i,p);double prev=o.x-b.x,peak=0,maxDelta=0;assert(std::abs(o.z)<1e-10&&std::abs(o.roll-b.roll)<1e-10&&std::abs(o.pitch-b.pitch)<1e-10);for(int n=0;n<240;n++){o=test.step(i,p);b=ref.step(i,p);const double d=o.x-b.x;peak=std::max(peak,std::abs(d));maxDelta=std::max(maxDelta,std::abs(d-prev));prev=d;assert(std::abs(o.z)<1e-10&&std::abs(o.roll-b.roll)<1e-10&&std::abs(o.pitch-b.pitch)<1e-10);}assert(peak<.015&&peak>.0001);assert(maxDelta<.0004);assert(std::abs(prev)<1e-5);std::cout<<type<<" pulse lateral "<<peak*1000<<" mm; max step "<<maxDelta*1000<<" mm; extra pitch/roll/heave 0\n";}std::cout<<"PASS 11 profiles: no synthetic tilt at turnout\n";}

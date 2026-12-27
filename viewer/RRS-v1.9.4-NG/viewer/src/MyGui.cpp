@@ -1,3 +1,5 @@
+#include "Logger.h"
+#include "NgNyCabGarland.h"
 #include "MyGui.h"
 #include "NgHudLayout.h"
 #include <cmath>
@@ -425,6 +427,7 @@ void MyGui::showSettings() const
 
     ImGui::Separator();
     ImGui::TextUnformatted(u8"Оборудование и звук");
+    {int m=int(ngny::mode());const char* modes[]={u8"Постоянное свечение",u8"Плавное дыхание",u8"Попеременные группы",u8"Бегущая мягкая волна",u8"Медленное общее мигание",u8"Выключено"};if(ImGui::Combo(u8"Новогодние гирлянды в кабине (Ctrl+Shift+G)",&m,modes,6)){ngny::setMode(ngny::Mode(m));LOG_INFO("NG NY cab garlands mode: %s (local viewer session)",ngny::modeName(ngny::mode()));}int bright=ngny::ambientBrightness();if(ImGui::SliderInt(u8"Подсветка кабины от гирлянд",&bright,0,100,"%d%%"))ngny::setAmbientBrightness(bright);ImGui::TextDisabled(u8"0%: лампочки светятся, но не освещают поверхности. Только декор ny-lights.");}
         if(params->ngTemWipersAvailable){
             ImGui::Checkbox(u8"Передние дворники ТЭМ15 (кабина 1)",&params->ngTemWipersFront);
             ImGui::Checkbox(u8"Задние дворники ТЭМ15 (кабина 2)",&params->ngTemWipersRear);

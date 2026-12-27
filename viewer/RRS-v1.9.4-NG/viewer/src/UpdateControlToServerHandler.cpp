@@ -1,4 +1,5 @@
 #include "NgWiperChord.h"
+#include "NgNyGarlandChord.h"
 #include "UpdateControlToServerHandler.h"
 //#include "Logger.h"
 #include "tcp-client.h"
@@ -23,7 +24,7 @@ UpdateControlToServerHandler::UpdateControlToServerHandler(TcpClient* tc, std::f
 //------------------------------------------------------------------------------
 void UpdateControlToServerHandler::apply(vsg::KeyPressEvent& keyPress)
 {
-    if (!_manual_enabled || _awaiting_ack || keyPress.repeatCount>1 || ngIsWiperChord(keyPress)) return;
+    if (!_manual_enabled || _awaiting_ack || keyPress.repeatCount>1 || (ngIsWiperChord(keyPress)||ngny::isChord(keyPress))) return;
 //    LOG_INFO("press %u", keyPress.keyBase);
     // Массив нажатых клавиш для сервера
     if (KeySymbolsRRS.count(keyPress.keyBase))
@@ -41,7 +42,7 @@ void UpdateControlToServerHandler::apply(vsg::KeyPressEvent& keyPress)
 //------------------------------------------------------------------------------
 void UpdateControlToServerHandler::apply(vsg::KeyReleaseEvent& keyRelease)
 {
-    if (!_manual_enabled || _awaiting_ack || ngIsWiperChord(keyRelease)) return;
+    if (!_manual_enabled || _awaiting_ack || (ngIsWiperChord(keyRelease)||ngny::isChord(keyRelease))) return;
 //    LOG_INFO("release %u", keyRelease.keyBase);
     if (_pressed_keys.erase(keyRelease.keyBase))
     {

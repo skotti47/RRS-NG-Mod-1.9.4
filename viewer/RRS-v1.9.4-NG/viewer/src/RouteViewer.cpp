@@ -17,6 +17,8 @@
 #include "NgWind.h"
 #include "NgPantoArc.h"
 #include "NgMirror.h"
+#include "NgNyCabGarland.h"
+#include "NgNyGarlandKeyHandler.h"
 #include "NgDieselExhaust.h"
 #include "NgWheelSnow.h"
 #include "NgCabAtmosphere.h"
@@ -751,6 +753,22 @@ int RouteViewer::run()
             if(lookAt&&!viewer->recordAndSubmitTasks.empty())
                 if(auto pager=viewer->recordAndSubmitTasks.front()->databasePager.cast<AnimatedDatabasePager>())
                     pager->noteCamera(lookAt->eye);
+            ngny::commitFrame(); // local visual mode, never a server control
+            static std::vector<ngny::Center> festiveCenters;festiveCenters.clear(); // reuse small per-cab buffer
+            auto currentFestive=vehicles_handler?vehicles_handler->getCurrentVehicle():nullptr;
+            if(vehicles_handler)for(const auto& v:vehicles_handler->getVehicles()){
+                for(auto& lod:v.animated_nodes)if(auto n=lod->children[0].node){
+                    if(auto* rig=n->getObject<ngny::Rig>(ngny::rigKey)){
+                        rig->update(); // loaded/compiled model only, same frame thread as stock animation
+                        if(&v==currentFestive)festiveCenters.insert(festiveCenters.end(),rig->centers.begin(),rig->centers.end());
+                    }
+                }
+            }
+            static int previousFestiveLog=-1;static size_t previousFestiveAnchors=0;
+            if(previousFestiveLog!=int(ngny::mode())||previousFestiveAnchors!=festiveCenters.size()){previousFestiveLog=int(ngny::mode());previousFestiveAnchors=festiveCenters.size();LOG_INFO("NG NY current cab rig anchors=%llu mode=%s",static_cast<unsigned long long>(festiveCenters.size()),ngny::modeName(ngny::mode()));}
+            if(currentFestive&&lookAt&&upd_viewer_handler)
+                ngny::localLights().update(festiveCenters,currentFestive->transform->matrix,lookAt->eye,upd_viewer_handler->speedFocusInfo().cabin);
+            else ngny::localLights().hide();
             viewer->recordAndSubmit();
             viewer->present();
             auto flushNow=clock::now();if(flushNow-lastLogFlush>=seconds(1)){Logger::instance().flushPending();lastLogFlush=flushNow;}
@@ -1136,7 +1154,7 @@ void RouteViewer::initScenegraph()
     if(ngWorldRain) mainWeatherOnly(ngWorldRain->node());
     if(!std::getenv("RRS_NG_DIAG_DISABLE_SIGNAL_BEAMS")){ngSignalBeams=std::make_unique<NgSignalBeams>(settings.ng_weather_quality);root->addChild(ngSignalBeams->node());}
     ngWorldLeaves=std::make_unique<NgWorldRain>(settings.ng_weather_quality,true);mainWeatherOnly(ngWorldLeaves->node());
-    ngArc=std::make_unique<ngarc::ArcEffect>(settings.ng_weather_quality);root->addChild(ngArc->node());
+    ngArc=std::make_unique<ngarc::ArcEffect>(settings.ng_weather_quality);root->addChild(ngArc->node());root->addChild(ngny::localLights().node());
     ngDieselExhaust=std::make_unique<NgDieselExhaust>(settings.ng_weather_quality);root->addChild(ngDieselExhaust->node());
     if(!(std::getenv("RRS_NG_DYNAMIC_SOAK")&&std::getenv("RRS_NG_DIAG_DISABLE_WHEEL_SNOW"))){ngWheelSnow=std::make_unique<NgWheelSnow>(settings.ng_weather_quality);mainWeatherOnly(ngWheelSnow->node());}
     LOG_INFO("NG world-space precipitation layer initialized");
@@ -1637,6 +1655,7 @@ void RouteViewer::initViewer()
 
     viewer->addEventHandler(vsgImGui::SendEventsToImGui::create());
     viewer->addEventHandler(NgWiperKeyHandler::create(GUIparams));
+    viewer->addEventHandler(NgNyGarlandKeyHandler::create());
     viewer->addEventHandler(NgHudKeyHandler::create(GUIparams));
     viewer->addEventHandler(upd_server_control);
     viewer->addEventHandler(upd_viewer_handler);

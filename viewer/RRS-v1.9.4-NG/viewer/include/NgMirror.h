@@ -4,6 +4,7 @@
 #include <vsg/all.h>
 #include "VehicleExterior.h"
 #include "NgMirrorProfiles.h"
+#include "NgNyProfile.h"
 #include "NgMirrorMask.h"
 #include "NgPipelineSafety.h"
 #include <algorithm>
@@ -17,7 +18,7 @@
 namespace ngmirror {
 struct Quality {uint32_t width,height;double farDistance,seconds;int count;};
 inline Quality quality(int q){switch(q){case 1:return {128,192,90,.125,2};case 2:return {256,384,180,.067,2};case 3:return {384,576,350,.04,2};default:return {0,0,0,0,0};}}
-inline std::string pathKey(std::string p){std::replace(p.begin(),p.end(),'\\','/');for(auto& c:p)c=char(std::tolower(static_cast<unsigned char>(c)));if(p.empty()||p.front()!='/')p.insert(p.begin(),'/');return p;}
+inline std::string pathKey(std::string p){p=ngny::profilePath(p);std::replace(p.begin(),p.end(),'\\','/');for(auto& c:p)c=char(std::tolower(static_cast<unsigned char>(c)));if(p.empty()||p.front()!='/')p.insert(p.begin(),'/');return p;}
 inline bool suffix(const std::string& p,const std::string& s){return p.size()>=s.size()&&p.compare(p.size()-s.size(),s.size(),s)==0;}
 inline vsg::dvec3 toVehicle(vsg::dvec3 p){return {p.x,-p.z,p.y};}
 inline bool valid(vsg::dvec3 p){return std::isfinite(p.x)&&std::isfinite(p.y)&&std::isfinite(p.z);}
