@@ -57,4 +57,4 @@
 - [Комплект новогодних перекрасок с NG Mod 1.0.1](https://github.com/skotti47/RRS-NG-Mod-1.9.4/releases/download/v1.0.1/RRS_New_Year_Collection_1.9.4_NG_Mod_1.0.1.zip) — включает полный установщик и отдельные игровые ресурсы.
 - [SHA-256 комплекта](https://github.com/skotti47/RRS-NG-Mod-1.9.4/releases/download/v1.0.1/SHA256SUMS_NG_Mod_Collection.txt).
 
-GPL-2.0 относится к изменённому Viewer и его исходникам. Перекраски являются отдельными ресурсами; лицензии исходных моделей и текстур сохранены. Самостоятельная Stock-коллекция на GitHub не публикуется.
+GPL-2.0
